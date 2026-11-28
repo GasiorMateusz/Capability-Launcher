@@ -23,6 +23,7 @@ export default defineConfig({
   forbidOnly: Boolean(process.env.CI),
   retries: process.env.CI ? 1 : 0,
   workers: 1,
+  timeout: 60_000,
   reporter: "list",
   globalTeardown: "./e2e/global-teardown.ts",
   use: {
@@ -47,6 +48,10 @@ export default defineConfig({
       HOST: "127.0.0.1",
       PORT: String(port),
       LOG_LEVEL: "INFO",
+      MAX_CONCURRENT_EXECUTIONS: "2",
+      BUILD_TIMEOUT_SECONDS: "120",
+      EXECUTION_TIMEOUT_SECONDS: "60",
+      MAX_UPLOAD_SIZE_MB: "50",
     },
   },
 });

@@ -2,11 +2,25 @@ import type { components } from "./types";
 
 export type HealthResponse = components["schemas"]["HealthResponse"];
 
-export type BuildStatus = "building" | "ready" | "build_failed";
+export type CapabilityDTO = components["schemas"]["CapabilityDTO"];
 
-export type RunStatus = "running" | "completed" | "failed" | "killed" | "timed_out";
+export type BuildStatus = CapabilityDTO["build_status"];
 
-export type TerminalRunStatus = "completed" | "failed" | "killed" | "timed_out";
+export type RunEntity = components["schemas"]["RunEntity"];
+
+export type RunStatus = RunEntity["status"];
+
+export type TerminalRunStatus = Exclude<RunStatus, "running">;
+
+export type RunListResponseDTO = components["schemas"]["RunListResponseDTO"];
+
+export type ArtifactItemDTO = components["schemas"]["ArtifactItemDTO"];
+
+export interface RunExitEventDTO {
+  status: TerminalRunStatus;
+  exit_code?: RunEntity["exit_code"];
+  finished_at: string;
+}
 
 export type ParameterScalar = string | number | boolean;
 
@@ -37,50 +51,12 @@ export interface ParameterSchema {
   required?: readonly string[];
 }
 
-export interface CapabilityDTO {
-  id: string;
-  title: string;
-  description: string;
-  author: string;
-  entrypoint: string;
-  tags: string[];
-  version: string;
-  build_status: BuildStatus;
-  build_error?: string | null;
-  parameters_schema: Record<string, unknown>;
-  updated_at: string;
-}
-
-export interface RunEntity {
-  job_id: string;
-  capability_id: string;
-  status: RunStatus;
-  exit_code?: number | null;
-  started_at: string;
-  finished_at?: string | null;
-}
-
-export interface RunListResponseDTO {
-  items: RunEntity[];
-  active_count: number;
-  max_concurrent: number;
-}
-
-export interface ArtifactItemDTO {
-  path: string;
-  size_bytes: number;
-}
-
-export interface RunExitEventDTO {
-  status: TerminalRunStatus;
-  exit_code?: number | null;
-  finished_at: string;
-}
+export type OpenAPIValidationError = components["schemas"]["ValidationError"];
 
 export interface ValidationErrorItem {
   loc?: readonly (string | number)[];
-  msg: string;
-  type?: string;
+  msg: OpenAPIValidationError["msg"];
+  type?: OpenAPIValidationError["type"];
 }
 
 export interface ApiErrorPayload {
