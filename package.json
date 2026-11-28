@@ -1,0 +1,14 @@
+{
+  "name": "capability-launcher",
+  "private": true,
+  "version": "0.1.0",
+  "scripts": {
+    "generate:types": "python scripts/generate_types.py",
+    "verify:fast": "python scripts/verify.py fast",
+    "verify:all": "python scripts/verify.py all",
+    "test:e2e": "playwright test"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.50.0"
+  }
+}
