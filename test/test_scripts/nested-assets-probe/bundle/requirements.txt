@@ -1,0 +1,2 @@
+# Comment-only requirements file (valid per PRD/API plan)
+

@@ -1,0 +1,6 @@
+ id , name , role , status 
+ 1 , Alice ,  Platform Eng  , active 
+ , , , 
+ 2 , Bob ,  Ops  , pending 
+   
+ 3 , Charlie ,  QA  , active 

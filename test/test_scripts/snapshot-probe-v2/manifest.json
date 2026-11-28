@@ -1,0 +1,26 @@
+{
+  "id": "snapshot-probe",
+  "title": "Update Lock & Rebuild Probe (v2)",
+  "description": "Updated v2.0.0 package with the same ID and an updated parameters_schema for POST /api/capabilities in-place rebuilds once no runs are active or queued.",
+  "author": "qa-team",
+  "version": "2.0.0",
+  "entrypoint": "main.py",
+  "tags": ["snapshot", "update-test"],
+  "parameters_schema": {
+    "type": "object",
+    "properties": {
+      "sleep_seconds": {
+        "type": "number",
+        "title": "Hold Duration (s)",
+        "default": 0.5,
+        "minimum": 0,
+        "maximum": 120
+      },
+      "new_param_v2": {
+        "type": "string",
+        "title": "V2 Parameter",
+        "default": "updated-value"
+      }
+    }
+  }
+}

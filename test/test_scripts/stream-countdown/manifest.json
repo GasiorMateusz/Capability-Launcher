@@ -1,0 +1,43 @@
+{
+  "id": "stream-countdown",
+  "title": "Stream Countdown & Signal Probe",
+  "description": "Tests custom entrypoint filename, timed streaming output, reconnect replay, cancellation (SIGTERM/SIGKILL), non-zero exit codes, and timeout_seconds.",
+  "author": "ops-team",
+  "version": "1.0.0",
+  "entrypoint": "runner.py",
+  "tags": ["streaming", "ops", "timeout-test"],
+  "timeout_seconds": 60,
+  "parameters_schema": {
+    "type": "object",
+    "properties": {
+      "steps": {
+        "type": "integer",
+        "title": "Step Count",
+        "description": "Number of timed log ticks to emit.",
+        "default": 5,
+        "minimum": 1,
+        "maximum": 600
+      },
+      "delay_seconds": {
+        "type": "number",
+        "title": "Delay Between Steps (s)",
+        "default": 0.5,
+        "minimum": 0,
+        "maximum": 30
+      },
+      "emit_stderr": {
+        "type": "boolean",
+        "title": "Emit Stderr on Even Steps",
+        "default": true
+      },
+      "exit_code": {
+        "type": "integer",
+        "title": "Target Exit Code",
+        "description": "Use non-zero (e.g. 2) to test failed run persistence.",
+        "default": 0,
+        "minimum": 0,
+        "maximum": 255
+      }
+    }
+  }
+}

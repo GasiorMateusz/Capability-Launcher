@@ -1,0 +1,40 @@
+{
+  "id": "process-tree-probe",
+  "title": "Process Tree & Blast Radius Probe",
+  "description": "Spawns child subprocesses and simulates sleep, SIGTERM ignore, unhandled exceptions, non-zero exits, or segfaults to verify <1s process-group cleanup and API isolation.",
+  "author": "ops-team",
+  "version": "1.0.0",
+  "entrypoint": "main.py",
+  "tags": ["isolation", "process-tree", "signal-test"],
+  "timeout_seconds": 30,
+  "parameters_schema": {
+    "type": "object",
+    "properties": {
+      "mode": {
+        "type": "string",
+        "title": "Execution Mode",
+        "enum": ["sleep", "exception", "nonzero_exit", "sigsegv"],
+        "default": "sleep"
+      },
+      "child_count": {
+        "type": "integer",
+        "title": "Child Subprocess Count",
+        "default": 2,
+        "minimum": 0,
+        "maximum": 10
+      },
+      "duration_seconds": {
+        "type": "number",
+        "title": "Sleep Duration (s)",
+        "default": 30,
+        "minimum": 0.1,
+        "maximum": 300
+      },
+      "ignore_sigterm": {
+        "type": "boolean",
+        "title": "Ignore SIGTERM (Force SIGKILL Escalation)",
+        "default": false
+      }
+    }
+  }
+}

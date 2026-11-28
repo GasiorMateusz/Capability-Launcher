@@ -1,0 +1,60 @@
+{
+  "id": "artifact-edge-cases",
+  "title": "Artifact, Schema & Multi-Stdin Probe",
+  "description": "Tests nested JSON Schema params, multi-prompt interactive input(), nested output/ artifact paths, binary artifacts, and invalid output/result.json graceful degradation.",
+  "author": "qa-team",
+  "version": "1.0.0",
+  "entrypoint": "main.py",
+  "tags": ["artifacts", "schema", "stdin"],
+  "parameters_schema": {
+    "type": "object",
+    "properties": {
+      "malformed_result_json": {
+        "type": "boolean",
+        "title": "Write Malformed output/result.json",
+        "default": true
+      },
+      "oversized_result_json": {
+        "type": "boolean",
+        "title": "Write >1 MiB output/result.json",
+        "default": false
+      },
+      "stdin_prompts": {
+        "type": "integer",
+        "title": "Sequential input() Prompts",
+        "default": 0,
+        "minimum": 0,
+        "maximum": 5
+      },
+      "labels": {
+        "type": "array",
+        "title": "Labels",
+        "items": {
+          "type": "string"
+        },
+        "default": ["alpha", "beta"]
+      },
+      "metadata": {
+        "type": "object",
+        "title": "Nested Metadata",
+        "properties": {
+          "env": {
+            "type": "string",
+            "enum": ["dev", "staging", "prod"],
+            "default": "staging"
+          },
+          "retries": {
+            "type": "integer",
+            "default": 2,
+            "minimum": 0,
+            "maximum": 10
+          }
+        },
+        "default": {
+          "env": "staging",
+          "retries": 2
+        }
+      }
+    }
+  }
+}

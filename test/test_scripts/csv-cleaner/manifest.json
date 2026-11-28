@@ -1,0 +1,38 @@
+{
+  "id": "csv-cleaner",
+  "title": "CSV Cleaner",
+  "description": "Cleans and normalizes uploaded CSV files, trims whitespace, optionally drops empty rows, and writes output/cleaned.csv + output/result.json.",
+  "author": "data-eng",
+  "version": "1.0.0",
+  "entrypoint": "main.py",
+  "tags": ["etl", "csv", "file-input"],
+  "parameters_schema": {
+    "type": "object",
+    "properties": {
+      "input_file": {
+        "type": "string",
+        "format": "file",
+        "title": "Source CSV File",
+        "description": "CSV file staged into the job input/ directory."
+      },
+      "delimiter": {
+        "type": "string",
+        "title": "CSV Delimiter",
+        "default": ",",
+        "minLength": 1,
+        "maxLength": 1
+      },
+      "trim_whitespace": {
+        "type": "boolean",
+        "title": "Trim Cell Whitespace",
+        "default": true
+      },
+      "drop_empty_rows": {
+        "type": "boolean",
+        "title": "Drop Empty Rows",
+        "default": true
+      }
+    },
+    "required": ["input_file"]
+  }
+}

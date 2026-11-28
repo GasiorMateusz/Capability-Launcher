@@ -1,0 +1,6 @@
+{
+  "id": "nested-assets-probe",
+  "title": "Nested Root & Assets Probe",
+  "version": "1.0.0",
+  "entrypoint": "src/run.py"
+}

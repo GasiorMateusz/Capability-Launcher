@@ -1,0 +1,42 @@
+{
+  "id": "ring-buffer-stress",
+  "title": "Ring Buffer Stress Probe",
+  "description": "Emits >10 MiB of indexed stdout/stderr lines to test byte-budget ring-buffer eviction, truncated replay, and .log persistence.",
+  "author": "qa-team",
+  "version": "1.0.0",
+  "entrypoint": "main.py",
+  "tags": ["streaming", "ring-buffer", "stress"],
+  "timeout_seconds": 120,
+  "parameters_schema": {
+    "type": "object",
+    "properties": {
+      "target_mb": {
+        "type": "number",
+        "title": "Target Output Size (MiB)",
+        "description": "Approximate volume of output to emit in mebibytes (>10 MiB triggers ring-buffer eviction).",
+        "default": 11.0,
+        "minimum": 0.01,
+        "maximum": 50.0
+      },
+      "line_bytes": {
+        "type": "integer",
+        "title": "Bytes Per Line",
+        "default": 1024,
+        "minimum": 64,
+        "maximum": 16384
+      },
+      "include_stderr": {
+        "type": "boolean",
+        "title": "Include Stderr Lines",
+        "default": true
+      },
+      "delay_ms": {
+        "type": "integer",
+        "title": "Delay Every 500 Lines (ms)",
+        "default": 0,
+        "minimum": 0,
+        "maximum": 1000
+      }
+    }
+  }
+}

@@ -1,0 +1,42 @@
+{
+  "id": "interactive-greeter",
+  "title": "Interactive Greeter & Param Echo",
+  "description": "Tests JSON Schema parameters, stdout/stderr streaming, interactive input() over two-way pipe, and structured output/result.json generation.",
+  "author": "qa-team",
+  "version": "1.0.0",
+  "entrypoint": "main.py",
+  "tags": ["smoke-test", "interactive", "stdlib"],
+  "parameters_schema": {
+    "type": "object",
+    "properties": {
+      "name": {
+        "type": "string",
+        "title": "Target Name",
+        "description": "Name used in greeting output.",
+        "default": "World",
+        "minLength": 1
+      },
+      "repeat": {
+        "type": "integer",
+        "title": "Repeat Count",
+        "description": "Number of greeting lines to emit.",
+        "default": 2,
+        "minimum": 1,
+        "maximum": 20
+      },
+      "tone": {
+        "type": "string",
+        "title": "Tone",
+        "enum": ["friendly", "formal", "concise"],
+        "default": "friendly"
+      },
+      "interactive": {
+        "type": "boolean",
+        "title": "Prompt via input()",
+        "description": "When true, waits for one line via stdin input() over the WebSocket pipe.",
+        "default": false
+      }
+    },
+    "required": ["name"]
+  }
+}
