@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import ctypes
 import json
 import os
 import zipfile
@@ -590,6 +591,148 @@ async def test_integration_stream_countdown_sse_and_log_download(
         assert f'filename="{job_id}.log"' in log_dl.headers.get("content-disposition", "")
 
 
+def _is_pid_alive(pid: int) -> bool:
+    if os.name == "nt":
+        windll = getattr(ctypes, "windll", None)
+        if windll is None:
+            return False
+        kernel32 = windll.kernel32
+        process_query_limited = 0x1000
+        synchronize = 0x00100000
+        wait_timeout = 0x00000102
+        handle = kernel32.OpenProcess(process_query_limited | synchronize, False, pid)
+        if not handle:
+            return False
+        try:
+            return int(kernel32.WaitForSingleObject(handle, 0)) == wait_timeout
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def test_file_field_traversal_rejected_without_leaking_dirs(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    data_dir = tmp_path / "data"
+    cap_dir = tmp_path / "cap"
+    cap_dir.mkdir(parents=True, exist_ok=True)
+    (cap_dir / "main.py").write_text("print('ok')\n", encoding="utf-8")
+    monkeypatch.setenv("DATA_DIR", str(data_dir))
+
+    schema = {
+        "type": "object",
+        "properties": {
+            "../../../escaped_outside_runs": {"type": "string", "format": "file"},
+        },
+        "required": ["../../../escaped_outside_runs"],
+    }
+    record = _make_record(cap_dir, "evil-escape", parameters_schema=schema)
+    monkeypatch.setattr(
+        "app.runs.get_capability_record", lambda cid: record if cid == "evil-escape" else None
+    )
+
+    with TestClient(create_app()) as client:
+        resp = client.post(
+            "/api/capabilities/evil-escape/runs",
+            data={"params": "{}"},
+            files={"../../../escaped_outside_runs": ("payload.txt", b"hello", "text/plain")},
+        )
+
+    assert resp.status_code == 422
+    assert not (data_dir / "escaped_outside_runs").exists()
+    assert list((data_dir / "runs").iterdir()) == []
+    assert list((data_dir / "logs").iterdir()) == []
+
+
+def test_reserved_param_names_and_invalid_regex_pattern_return_422(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    data_dir = tmp_path / "data"
+    cap_dir = tmp_path / "cap"
+    cap_dir.mkdir(parents=True, exist_ok=True)
+    (cap_dir / "main.py").write_text("print('ok')\n", encoding="utf-8")
+    monkeypatch.setenv("DATA_DIR", str(data_dir))
+
+    bad_records = {
+        "underscore-cap": _make_record(
+            cap_dir,
+            "underscore-cap",
+            parameters_schema={
+                "type": "object",
+                "properties": {"_secret": {"type": "string"}},
+            },
+        ),
+        "model-prefix-cap": _make_record(
+            cap_dir,
+            "model-prefix-cap",
+            parameters_schema={
+                "type": "object",
+                "properties": {"model_dump": {"type": "string"}},
+            },
+        ),
+        "bad-regex-cap": _make_record(
+            cap_dir,
+            "bad-regex-cap",
+            parameters_schema={
+                "type": "object",
+                "properties": {"code": {"type": "string", "pattern": "[unclosed"}},
+            },
+        ),
+    }
+    monkeypatch.setattr("app.runs.get_capability_record", lambda cid: bad_records.get(cid.lower()))
+
+    with TestClient(create_app()) as client:
+        for cap_id in bad_records:
+            resp = client.post(f"/api/capabilities/{cap_id}/runs", data={"params": "{}"})
+            assert resp.status_code == 422
+
+    assert list((data_dir / "runs").iterdir()) == []
+    assert list((data_dir / "logs").iterdir()) == []
+
+
+async def test_concurrent_start_run_respects_max_concurrent(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    data_dir = tmp_path / "data"
+    cap_dir = tmp_path / "cap"
+    cap_dir.mkdir(parents=True, exist_ok=True)
+    (cap_dir / "main.py").write_text("print('ok')\n", encoding="utf-8")
+    monkeypatch.setenv("DATA_DIR", str(data_dir))
+    monkeypatch.setenv("MAX_CONCURRENT_EXECUTIONS", "1")
+
+    record = _make_record(cap_dir, "race-cap")
+    monkeypatch.setattr("app.runs.get_capability_record", lambda _cid: record)
+
+    fake_procs: list[_FakeProcess] = []
+
+    async def _slow_spawn(*_args: object, **_kwargs: object) -> _FakeProcess:
+        await asyncio.sleep(0.05)
+        proc = _FakeProcess(pid=61000 + len(fake_procs), delay=5.0)
+        fake_procs.append(proc)
+        return proc
+
+    monkeypatch.setattr("app.runs.asyncio.create_subprocess_exec", _slow_spawn)
+
+    app = create_app()
+    async with _async_client(app) as client:
+        r1, r2 = await asyncio.gather(
+            client.post("/api/capabilities/race-cap/runs", data={"params": "{}"}),
+            client.post("/api/capabilities/race-cap/runs", data={"params": "{}"}),
+        )
+        statuses = sorted([r1.status_code, r2.status_code])
+        assert statuses == [202, 429]
+        assert len(list((data_dir / "runs").iterdir())) == 1
+        assert len(list((data_dir / "logs").iterdir())) == 1
+        for proc in fake_procs:
+            proc.terminate()
+
+
 @pytest.mark.integration
 async def test_integration_process_tree_kill_and_conflict(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
@@ -619,11 +762,18 @@ async def test_integration_process_tree_kill_and_conflict(
         assert runs.has_active_runs("process-tree-probe") is True
 
         probe_state_file = data_dir / "runs" / job_id / "output" / "probe_state.json"
+        probe_state: dict[str, Any] = {}
         for _ in range(60):
             if probe_state_file.is_file() and probe_state_file.stat().st_size > 0:
-                break
+                try:
+                    probe_state = json.loads(probe_state_file.read_text(encoding="utf-8"))
+                    if "parent_pid" in probe_state and "child_pids" in probe_state:
+                        break
+                except json.JSONDecodeError:
+                    pass
             await asyncio.sleep(0.05)
         assert probe_state_file.is_file()
+        assert len(probe_state["child_pids"]) == 2
 
         loop = asyncio.get_running_loop()
         started_kill = loop.time()
@@ -631,7 +781,7 @@ async def test_integration_process_tree_kill_and_conflict(
         kill_elapsed = loop.time() - started_kill
 
         assert del_resp.status_code == 204
-        assert kill_elapsed < 1.5
+        assert kill_elapsed < 1.0
 
         run_info = (await client.get(f"/api/runs/{job_id}")).json()
         assert run_info["status"] == "killed"
@@ -642,11 +792,66 @@ async def test_integration_process_tree_kill_and_conflict(
         second_del = await client.delete(f"/api/runs/{job_id}")
         assert second_del.status_code == 409
 
-        if os.name != "nt":
+        # Give OS a tiny moment on POSIX to reap reparented children if needed
+        for pid in [int(probe_state["parent_pid"]), *(int(p) for p in probe_state["child_pids"])]:
+            for _ in range(10):
+                if not _is_pid_alive(pid):
+                    break
+                await asyncio.sleep(0.05)
+            assert _is_pid_alive(pid) is False
+
+
+@pytest.mark.integration
+async def test_integration_process_tree_timeout_kills_children(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    data_dir = tmp_path / "data"
+    monkeypatch.setenv("DATA_DIR", str(data_dir))
+    monkeypatch.setenv("EXECUTION_TIMEOUT_SECONDS", "1")
+    record = _extract_fixture("process-tree-probe.zip", data_dir / "capabilities" / "probe")
+    monkeypatch.setattr("app.runs.get_capability_record", lambda _cid: record)
+
+    app = create_app()
+    async with _async_client(app) as client:
+        resp = await client.post(
+            "/api/capabilities/process-tree-probe/runs",
+            data={
+                "params": json.dumps(
+                    {
+                        "mode": "sleep",
+                        "child_count": 2,
+                        "duration_seconds": 15.0,
+                        "ignore_sigterm": True,
+                    }
+                )
+            },
+        )
+        assert resp.status_code == 202
+        job_id = resp.json()["job_id"]
+
+        run_info: dict[str, Any] = {}
+        for _ in range(80):
+            run_info = (await client.get(f"/api/runs/{job_id}")).json()
+            if run_info["status"] != "running":
+                break
+            await asyncio.sleep(0.1)
+
+        assert run_info["status"] == "timed_out"
+        assert run_info["exit_code"] is None
+
+        probe_state_file = data_dir / "runs" / job_id / "output" / "probe_state.json"
+        if probe_state_file.is_file():
             probe_state = json.loads(probe_state_file.read_text(encoding="utf-8"))
-            for child_pid in probe_state["child_pids"]:
-                with pytest.raises(ProcessLookupError):
-                    os.kill(int(child_pid), 0)
+            all_pids = [
+                int(probe_state["parent_pid"]),
+                *(int(p) for p in probe_state["child_pids"]),
+            ]
+            for pid in all_pids:
+                for _ in range(10):
+                    if not _is_pid_alive(pid):
+                        break
+                    await asyncio.sleep(0.05)
+                assert _is_pid_alive(pid) is False
 
 
 @pytest.mark.integration

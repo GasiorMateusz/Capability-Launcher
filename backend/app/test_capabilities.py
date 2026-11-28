@@ -10,9 +10,11 @@ import subprocess  # nosec B404
 import time
 import zipfile
 from collections.abc import Iterator
+from datetime import datetime
 from pathlib import Path
 from typing import IO, Literal
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
@@ -354,6 +356,75 @@ def test_conflict_guards_active_runs_and_building(
         ).status_code
         == 409
     )
+
+
+async def test_concurrent_same_cap_id_uploads_serialize_cleanly(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    data_dir = tmp_path / "data"
+    monkeypatch.setenv("DATA_DIR", str(data_dir))
+
+    pkg_v1 = _make_zip_bytes(
+        {
+            "manifest.json": json.dumps(
+                {"id": "concurrent-cap", "title": "Concurrent Cap", "version": "1.0.0"}
+            ),
+            "main.py": "print('v1')\n",
+        }
+    )
+    pkg_v2 = _make_zip_bytes(
+        {
+            "manifest.json": json.dumps(
+                {"id": "concurrent-cap", "title": "Concurrent Cap", "version": "2.0.0"}
+            ),
+            "main.py": "print('v2')\n",
+        }
+    )
+
+    orig_commit = capabilities._commit_staged_package
+    overlap_detected = False
+    active_commits = 0
+
+    def _tracked_commit(
+        staged: capabilities._StagedPackage,
+        target_data_dir: Path,
+    ) -> tuple[Path, Path | None, datetime]:
+        nonlocal active_commits, overlap_detected
+        active_commits += 1
+        if active_commits > 1:
+            overlap_detected = True
+        try:
+            time.sleep(0.05)
+            return orig_commit(staged, target_data_dir)
+        finally:
+            active_commits -= 1
+
+    monkeypatch.setattr(capabilities, "_commit_staged_package", _tracked_commit)
+
+    app = create_app()
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://testserver",
+        ) as client,
+    ):
+        r1, r2 = await asyncio.gather(
+            client.post(
+                "/api/capabilities",
+                files={"file": ("v1.zip", pkg_v1, "application/zip")},
+            ),
+            client.post(
+                "/api/capabilities",
+                files={"file": ("v2.zip", pkg_v2, "application/zip")},
+            ),
+        )
+        assert sorted([r1.status_code, r2.status_code]) == [200, 201]
+        assert overlap_detected is False
+        detail = await client.get("/api/capabilities/concurrent-cap")
+        assert detail.status_code == 200
+        assert detail.json()["version"] in {"1.0.0", "2.0.0"}
 
 
 def test_upload_exceeding_max_size_returns_413_and_leaves_no_files(

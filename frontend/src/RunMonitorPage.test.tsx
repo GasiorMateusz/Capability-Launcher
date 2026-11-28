@@ -104,9 +104,9 @@ describe("RunMonitorPage", () => {
 
     await waitFor(() => {
       expect(screen.getByText("running")).toBeInTheDocument();
+      expect(MockEventSource.instances).toHaveLength(1);
     });
 
-    expect(MockEventSource.instances).toHaveLength(1);
     const source = MockEventSource.instances[0];
     expect(source?.url).toBe("/api/runs/run_123/stream");
 

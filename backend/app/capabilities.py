@@ -60,7 +60,17 @@ class _StagedPackage:
 
 _catalog: dict[str, CapabilityRecord] = {}
 _build_tasks: dict[str, asyncio.Task[None]] = {}
+_cap_locks: dict[str, asyncio.Lock] = {}
 _active_runs_checker: Callable[[str], bool] | None = None
+
+
+def _get_cap_lock(cap_id: str) -> asyncio.Lock:
+    normalized = cap_id.lower()
+    lock = _cap_locks.get(normalized)
+    if lock is None:
+        lock = asyncio.Lock()
+        _cap_locks[normalized] = lock
+    return lock
 
 
 def get_capability_record(capability_id: str) -> CapabilityRecord | None:
@@ -725,6 +735,7 @@ async def startup() -> None:
     """Initialize capability catalog on application startup."""
     await shutdown()
     _catalog.clear()
+    _cap_locks.clear()
     settings = get_settings()
     records = await asyncio.to_thread(_scan_catalog_sync, settings.data_dir)
     _catalog.update(records)
@@ -738,6 +749,7 @@ async def shutdown() -> None:
     if tasks:
         await asyncio.gather(*tasks, return_exceptions=True)
     _build_tasks.clear()
+    _cap_locks.clear()
 
 
 @router.get("/api/capabilities", response_model=list[CapabilityDTO])
@@ -784,28 +796,29 @@ async def export_capability(capability_id: str) -> FileResponse:
 async def delete_capability(capability_id: str) -> Response:
     """Remove a capability and its stored files and virtual environment."""
     cap_id = capability_id.lower()
-    record = _catalog.get(cap_id)
-    if record is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Capability '{cap_id}' not found.",
-        )
-    if _has_active_runs(cap_id):
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail=f"Capability '{cap_id}' has active running jobs.",
-        )
-    if record.dto.build_status == "building":
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail=f"Capability '{cap_id}' is currently building.",
-        )
+    async with _get_cap_lock(cap_id):
+        record = _catalog.get(cap_id)
+        if record is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Capability '{cap_id}' not found.",
+            )
+        if _has_active_runs(cap_id):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Capability '{cap_id}' has active running jobs.",
+            )
+        if record.dto.build_status == "building":
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Capability '{cap_id}' is currently building.",
+            )
 
-    _catalog.pop(cap_id, None)
-    settings = get_settings()
-    await asyncio.to_thread(
-        _delete_capability_dirs, record.capability_dir, settings.data_dir / "venvs" / cap_id
-    )
+        _catalog.pop(cap_id, None)
+        settings = get_settings()
+        await asyncio.to_thread(
+            _delete_capability_dirs, record.capability_dir, settings.data_dir / "venvs" / cap_id
+        )
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
@@ -841,52 +854,53 @@ async def upload_capability(
     staged = await asyncio.to_thread(_validate_and_stage_zip, bytes(buffer))
     try:
         cap_id = staged.manifest.id
-        existing = _catalog.get(cap_id)
-        is_update = existing is not None
+        async with _get_cap_lock(cap_id):
+            existing = _catalog.get(cap_id)
+            is_update = existing is not None
 
-        if _has_active_runs(cap_id):
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail=f"Capability '{cap_id}' has active running jobs.",
-            )
-        if existing is not None and existing.dto.build_status == "building":
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail=f"Capability '{cap_id}' is currently building.",
+            if _has_active_runs(cap_id):
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=f"Capability '{cap_id}' has active running jobs.",
+                )
+            if existing is not None and existing.dto.build_status == "building":
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=f"Capability '{cap_id}' is currently building.",
+                )
+
+            target_cap_dir, target_venv_dir, updated_at = await asyncio.to_thread(
+                _commit_staged_package,
+                staged,
+                settings.data_dir,
             )
 
-        target_cap_dir, target_venv_dir, updated_at = await asyncio.to_thread(
-            _commit_staged_package,
-            staged,
-            settings.data_dir,
-        )
+            uses_venv = target_venv_dir is not None
+            build_status: BuildStatus = "building" if uses_venv else "ready"
+            dto = _build_dto(
+                staged.manifest,
+                staged.normalized_tags,
+                staged.entrypoint_rel,
+                build_status,
+                None,
+                updated_at,
+            )
+            _catalog[cap_id] = CapabilityRecord(
+                dto=dto,
+                capability_dir=target_cap_dir,
+                entrypoint_path=target_cap_dir / staged.entrypoint_rel,
+                uses_venv=uses_venv,
+                venv_dir=target_venv_dir,
+            )
+
+            if target_venv_dir is not None:
+                req_path = target_cap_dir / "requirements.txt"
+                task = asyncio.create_task(
+                    _build_venv(cap_id, target_venv_dir, req_path, settings.build_timeout_seconds)
+                )
+                _build_tasks[cap_id] = task
     finally:
         await asyncio.to_thread(shutil.rmtree, staged.staging_dir, True)
-
-    uses_venv = target_venv_dir is not None
-    build_status: BuildStatus = "building" if uses_venv else "ready"
-    dto = _build_dto(
-        staged.manifest,
-        staged.normalized_tags,
-        staged.entrypoint_rel,
-        build_status,
-        None,
-        updated_at,
-    )
-    _catalog[cap_id] = CapabilityRecord(
-        dto=dto,
-        capability_dir=target_cap_dir,
-        entrypoint_path=target_cap_dir / staged.entrypoint_rel,
-        uses_venv=uses_venv,
-        venv_dir=target_venv_dir,
-    )
-
-    if target_venv_dir is not None:
-        req_path = target_cap_dir / "requirements.txt"
-        task = asyncio.create_task(
-            _build_venv(cap_id, target_venv_dir, req_path, settings.build_timeout_seconds)
-        )
-        _build_tasks[cap_id] = task
 
     response.status_code = status.HTTP_200_OK if is_update else status.HTTP_201_CREATED
     return dto

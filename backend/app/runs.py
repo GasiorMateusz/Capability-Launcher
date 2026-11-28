@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import ctypes
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess  # nosec B404
@@ -26,9 +28,11 @@ from pydantic import (
     BaseModel,
     BeforeValidator,
     Field,
+    PydanticUserError,
     ValidationError,
     create_model,
 )
+from pydantic_core import SchemaError
 from starlette.datastructures import UploadFile as StarletteUploadFile
 
 from app.capabilities import CapabilityRecord, get_capability_record
@@ -41,6 +45,46 @@ _KILL_WAIT_SECONDS = 0.35
 _SSE_POLL_INTERVAL_SECONDS = 0.05
 _UPLOAD_CHUNK_SIZE = 1024 * 1024
 _TERMINAL_RUN_STATUSES: frozenset[str] = frozenset({"completed", "failed", "killed", "timed_out"})
+_WIN_PROCESS_SET_QUOTA = 0x0100
+_WIN_PROCESS_TERMINATE = 0x0001
+_WIN_JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
+_WIN_JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
+
+
+class _JobObjectBasicLimitInfo(ctypes.Structure):
+    _fields_ = (
+        ("PerProcessUserTimeLimit", ctypes.c_int64),
+        ("PerJobUserTimeLimit", ctypes.c_int64),
+        ("LimitFlags", ctypes.c_uint32),
+        ("MinimumWorkingSetSize", ctypes.c_size_t),
+        ("MaximumWorkingSetSize", ctypes.c_size_t),
+        ("ActiveProcessLimit", ctypes.c_uint32),
+        ("Affinity", ctypes.c_size_t),
+        ("PriorityClass", ctypes.c_uint32),
+        ("SchedulingClass", ctypes.c_uint32),
+    )
+
+
+class _IoCounters(ctypes.Structure):
+    _fields_ = (
+        ("ReadOperationCount", ctypes.c_uint64),
+        ("WriteOperationCount", ctypes.c_uint64),
+        ("OtherOperationCount", ctypes.c_uint64),
+        ("ReadTransferCount", ctypes.c_uint64),
+        ("WriteTransferCount", ctypes.c_uint64),
+        ("OtherTransferCount", ctypes.c_uint64),
+    )
+
+
+class _JobObjectExtendedLimitInfo(ctypes.Structure):
+    _fields_ = (
+        ("BasicLimitInformation", _JobObjectBasicLimitInfo),
+        ("IoInfo", _IoCounters),
+        ("ProcessMemoryLimit", ctypes.c_size_t),
+        ("JobMemoryLimit", ctypes.c_size_t),
+        ("PeakProcessMemoryUsed", ctypes.c_size_t),
+        ("PeakJobMemoryUsed", ctypes.c_size_t),
+    )
 
 
 @dataclass(slots=True)
@@ -50,12 +94,14 @@ class _ManagedRun:
     log_path: Path
     done_event: asyncio.Event = field(default_factory=asyncio.Event)
     process: asyncio.subprocess.Process | None = None
+    win_job_handle: int | None = None
     monitor_task: asyncio.Task[None] | None = None
     kill_requested: bool = False
 
 
 _active_runs: dict[str, _ManagedRun] = {}
 _finished_runs: deque[_ManagedRun] = deque(maxlen=500)
+_run_slot_lock = asyncio.Lock()
 
 
 def has_active_runs(capability_id: str) -> bool:
@@ -81,11 +127,12 @@ def _prune_runtime_dirs(data_dir: Path) -> None:
 
 async def startup() -> None:
     """Prune stale run artifacts/logs and reset run state on startup."""
-    global _finished_runs
+    global _finished_runs, _run_slot_lock
     settings = get_settings()
     await asyncio.to_thread(_prune_runtime_dirs, settings.data_dir)
     _active_runs.clear()
     _finished_runs = deque(maxlen=max(0, settings.max_finished_runs))
+    _run_slot_lock = asyncio.Lock()
 
 
 async def shutdown() -> None:
@@ -94,7 +141,7 @@ async def shutdown() -> None:
     for managed in active_snapshot:
         managed.kill_requested = True
         if managed.process is not None and managed.process.returncode is None:
-            await _terminate_process_group(managed.process)
+            await _terminate_process_group(managed.process, managed.win_job_handle)
 
     tasks = [
         managed.monitor_task for managed in active_snapshot if managed.monitor_task is not None
@@ -226,6 +273,35 @@ def _schema_base_type(prop: dict[str, Any]) -> Any:
     return Any
 
 
+def _validate_file_field_name(field_name: str) -> None:
+    if (
+        not field_name
+        or field_name in {".", ".."}
+        or "/" in field_name
+        or "\\" in field_name
+        or "\x00" in field_name
+        or ".." in field_name
+        or Path(field_name).name != field_name
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=f"Invalid file field name '{field_name}'.",
+        )
+
+
+def _validate_param_field_name(field_name: str) -> None:
+    if (
+        not field_name
+        or field_name.startswith("_")
+        or field_name.startswith("model_")
+        or hasattr(BaseModel, field_name)
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=f"Invalid or reserved parameter name '{field_name}'.",
+        )
+
+
 def _build_params_model(
     capability_id: str,
     non_file_props: dict[str, dict[str, Any]],
@@ -233,6 +309,7 @@ def _build_params_model(
 ) -> type[BaseModel]:
     field_definitions: dict[str, Any] = {}
     for field_name, prop in non_file_props.items():
+        _validate_param_field_name(field_name)
         base_type = _schema_base_type(prop)
         enum_values = prop.get("enum")
         if isinstance(enum_values, list) and enum_values:
@@ -244,7 +321,15 @@ def _build_params_model(
         if isinstance(prop.get("maxLength"), int):
             field_kwargs["max_length"] = prop["maxLength"]
         if isinstance(prop.get("pattern"), str):
-            field_kwargs["pattern"] = prop["pattern"]
+            raw_pattern = prop["pattern"]
+            try:
+                re.compile(raw_pattern)
+            except re.error as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail=f"Invalid regex pattern for parameter '{field_name}': {exc}",
+                ) from exc
+            field_kwargs["pattern"] = raw_pattern
         min_val = prop.get("minimum")
         if isinstance(min_val, int | float) and not isinstance(min_val, bool):
             field_kwargs["ge"] = min_val
@@ -275,7 +360,13 @@ def _build_params_model(
             )
 
     model_name = f"RunParams_{capability_id.replace('-', '_')}"
-    return cast(type[BaseModel], create_model(model_name, **field_definitions))
+    try:
+        return cast(type[BaseModel], create_model(model_name, **field_definitions))
+    except (ValueError, TypeError, PydanticUserError, SchemaError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=f"Invalid parameter schema: {exc}",
+        ) from exc
 
 
 async def _read_upload_bounded(upload: StarletteUploadFile, max_bytes: int) -> bytes:
@@ -295,7 +386,90 @@ async def _read_upload_bounded(upload: StarletteUploadFile, max_bytes: int) -> b
     return b"".join(chunks)
 
 
-async def _terminate_process_group(proc: asyncio.subprocess.Process) -> None:
+def _get_win_kernel32() -> Any | None:
+    if os.name != "nt":
+        return None
+    windll = getattr(ctypes, "windll", None)
+    if windll is None:
+        return None
+    kernel32 = windll.kernel32
+    kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p]
+    kernel32.CreateJobObjectW.restype = ctypes.c_void_p
+    kernel32.SetInformationJobObject.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+    ]
+    kernel32.SetInformationJobObject.restype = ctypes.c_int
+    kernel32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+    kernel32.OpenProcess.restype = ctypes.c_void_p
+    kernel32.AssignProcessToJobObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    kernel32.AssignProcessToJobObject.restype = ctypes.c_int
+    kernel32.TerminateJobObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    kernel32.TerminateJobObject.restype = ctypes.c_int
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    kernel32.CloseHandle.restype = ctypes.c_int
+    return kernel32
+
+
+def _create_and_assign_win_job(pid: int) -> int | None:
+    kernel32 = _get_win_kernel32()
+    if kernel32 is None:
+        return None
+    job_handle = kernel32.CreateJobObjectW(None, None)
+    if not job_handle:
+        return None
+    info = _JobObjectExtendedLimitInfo()
+    info.BasicLimitInformation.LimitFlags = _WIN_JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    ok = kernel32.SetInformationJobObject(
+        job_handle,
+        _WIN_JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+        ctypes.byref(info),
+        ctypes.sizeof(info),
+    )
+    if not ok:
+        kernel32.CloseHandle(job_handle)
+        return None
+    proc_handle = kernel32.OpenProcess(
+        _WIN_PROCESS_SET_QUOTA | _WIN_PROCESS_TERMINATE,
+        False,
+        pid,
+    )
+    if not proc_handle:
+        kernel32.CloseHandle(job_handle)
+        return None
+    try:
+        assigned = kernel32.AssignProcessToJobObject(job_handle, proc_handle)
+    finally:
+        kernel32.CloseHandle(proc_handle)
+    if not assigned:
+        kernel32.CloseHandle(job_handle)
+        return None
+    return int(job_handle)
+
+
+def _terminate_win_job(job_handle: int | None) -> bool:
+    if job_handle is None:
+        return False
+    kernel32 = _get_win_kernel32()
+    if kernel32 is None:
+        return False
+    return bool(kernel32.TerminateJobObject(job_handle, 1))
+
+
+def _close_win_job(job_handle: int | None) -> None:
+    if job_handle is None:
+        return
+    kernel32 = _get_win_kernel32()
+    if kernel32 is not None:
+        kernel32.CloseHandle(job_handle)
+
+
+async def _terminate_process_group(
+    proc: asyncio.subprocess.Process,
+    win_job_handle: int | None = None,
+) -> None:
     if proc.returncode is not None:
         return
 
@@ -328,6 +502,13 @@ async def _terminate_process_group(proc: asyncio.subprocess.Process) -> None:
             proc.kill()
         return
 
+    if _terminate_win_job(win_job_handle):
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=0.5)
+            return
+        except TimeoutError:
+            pass
+
     taskkill_exe = shutil.which("taskkill")
     if taskkill_exe is not None:
         with contextlib.suppress(OSError, TimeoutError):
@@ -341,7 +522,7 @@ async def _terminate_process_group(proc: asyncio.subprocess.Process) -> None:
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.DEVNULL,
             )
-            await asyncio.wait_for(killer.wait(), timeout=0.6)
+            await asyncio.wait_for(killer.wait(), timeout=5.0)
 
     if proc.returncode is None:
         try:
@@ -349,7 +530,7 @@ async def _terminate_process_group(proc: asyncio.subprocess.Process) -> None:
         except ProcessLookupError:
             return
     with contextlib.suppress(TimeoutError):
-        await asyncio.wait_for(proc.wait(), timeout=0.4)
+        await asyncio.wait_for(proc.wait(), timeout=0.5)
 
 
 def _append_exit_footer(
@@ -383,15 +564,18 @@ async def _monitor_run(managed: _ManagedRun, timeout_seconds: int) -> None:
                     final_status = "killed"
                     exit_code = None
                 else:
-                    await _terminate_process_group(proc)
+                    await _terminate_process_group(proc, managed.win_job_handle)
                     final_status = "timed_out"
                     exit_code = None
     except asyncio.CancelledError:
         if proc is not None and proc.returncode is None:
-            await _terminate_process_group(proc)
+            await _terminate_process_group(proc, managed.win_job_handle)
         final_status = "killed"
         exit_code = None
     finally:
+        if managed.win_job_handle is not None:
+            _close_win_job(managed.win_job_handle)
+            managed.win_job_handle = None
         finished_at = datetime.now(UTC)
         with contextlib.suppress(OSError):
             await asyncio.to_thread(
@@ -539,6 +723,9 @@ async def start_run(capability_id: str, request: Request) -> RunEntity:
         record.dto.parameters_schema
     )
 
+    for field_name in file_fields:
+        _validate_file_field_name(field_name)
+
     for key in uploaded_files:
         if key not in file_fields:
             raise HTTPException(
@@ -571,6 +758,7 @@ async def start_run(capability_id: str, request: Request) -> RunEntity:
     max_upload_bytes = settings.max_upload_size_mb * 1024 * 1024
     staged_uploads: dict[str, tuple[str, bytes]] = {}
     for field_name, upload in uploaded_files.items():
+        _validate_file_field_name(field_name)
         sanitized = _sanitize_filename(upload.filename)
         if not sanitized:
             raise HTTPException(
@@ -592,93 +780,123 @@ async def start_run(capability_id: str, request: Request) -> RunEntity:
 
     validated_params: dict[str, Any] = validated_model.model_dump(exclude_none=True)
 
-    job_id = f"run_{uuid.uuid4().hex[:12]}"
-    while job_id in _active_runs:
-        job_id = f"run_{uuid.uuid4().hex[:12]}"
-
-    job_dir = settings.data_dir / "runs" / job_id
-    input_dir = job_dir / "input"
-    output_dir = job_dir / "output"
-    logs_dir = settings.data_dir / "logs"
-    log_path = logs_dir / f"{job_id}.log"
-
-    input_dir.mkdir(parents=True, exist_ok=True)
-    output_dir.mkdir(parents=True, exist_ok=True)
-    logs_dir.mkdir(parents=True, exist_ok=True)
-    log_path.touch()
-
-    resolved_input_dir = input_dir.resolve()
-    for field_name, (sanitized_name, content_bytes) in staged_uploads.items():
-        field_dir = input_dir / field_name
-        field_dir.mkdir(parents=True, exist_ok=True)
-        dest_path = (field_dir / sanitized_name).resolve()
-        if not dest_path.is_relative_to(resolved_input_dir):
+    async with _run_slot_lock:
+        if len(_active_runs) >= settings.max_concurrent_executions:
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                detail=f"Invalid file staging path for '{field_name}'.",
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail=(
+                    f"Maximum concurrent executions ({settings.max_concurrent_executions}) reached."
+                ),
             )
-        dest_path.write_bytes(content_bytes)
-        validated_params[field_name] = f"input/{field_name}/{sanitized_name}"
 
-    params_path = job_dir / "params.json"
-    params_path.write_text(json.dumps(validated_params, indent=2), encoding="utf-8")
+        job_id = f"run_{uuid.uuid4().hex[:12]}"
+        while job_id in _active_runs:
+            job_id = f"run_{uuid.uuid4().hex[:12]}"
 
-    env = _build_sanitized_env(job_dir, params_path, venv_bin)
-    log_handle = log_path.open("ab")
-    try:
-        if os.name == "nt":
-            creationflags: int = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-            proc = await asyncio.create_subprocess_exec(
-                str(python_exe),
-                str(record.entrypoint_path),
-                cwd=str(job_dir),
-                env=env,
-                stdin=asyncio.subprocess.DEVNULL,
-                stdout=log_handle,
-                stderr=asyncio.subprocess.STDOUT,
-                creationflags=creationflags,
+        job_dir = settings.data_dir / "runs" / job_id
+        input_dir = job_dir / "input"
+        output_dir = job_dir / "output"
+        logs_dir = settings.data_dir / "logs"
+        log_path = logs_dir / f"{job_id}.log"
+
+        resolved_input_dir = input_dir.resolve()
+        for field_name, (sanitized_name, _) in staged_uploads.items():
+            _validate_file_field_name(field_name)
+            dest_path = (input_dir / field_name / sanitized_name).resolve()
+            if not dest_path.is_relative_to(resolved_input_dir):
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail=f"Invalid file staging path for '{field_name}'.",
+                )
+
+        win_job_handle: int | None = None
+        proc: asyncio.subprocess.Process | None = None
+        try:
+            input_dir.mkdir(parents=True, exist_ok=True)
+            output_dir.mkdir(parents=True, exist_ok=True)
+            logs_dir.mkdir(parents=True, exist_ok=True)
+            log_path.touch()
+
+            for field_name, (sanitized_name, content_bytes) in staged_uploads.items():
+                field_dir = input_dir / field_name
+                dest_path = (field_dir / sanitized_name).resolve()
+                if not dest_path.is_relative_to(resolved_input_dir):
+                    raise HTTPException(
+                        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                        detail=f"Invalid file staging path for '{field_name}'.",
+                    )
+                field_dir.mkdir(parents=True, exist_ok=True)
+                dest_path.write_bytes(content_bytes)
+                validated_params[field_name] = f"input/{field_name}/{sanitized_name}"
+
+            params_path = job_dir / "params.json"
+            params_path.write_text(json.dumps(validated_params, indent=2), encoding="utf-8")
+
+            env = _build_sanitized_env(job_dir, params_path, venv_bin)
+            log_handle = log_path.open("ab")
+            try:
+                if os.name == "nt":
+                    creationflags: int = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                    proc = await asyncio.create_subprocess_exec(
+                        str(python_exe),
+                        str(record.entrypoint_path),
+                        cwd=str(job_dir),
+                        env=env,
+                        stdin=asyncio.subprocess.DEVNULL,
+                        stdout=log_handle,
+                        stderr=asyncio.subprocess.STDOUT,
+                        creationflags=creationflags,
+                    )
+                    win_job_handle = _create_and_assign_win_job(proc.pid)
+                else:
+                    proc = await asyncio.create_subprocess_exec(
+                        str(python_exe),
+                        str(record.entrypoint_path),
+                        cwd=str(job_dir),
+                        env=env,
+                        stdin=asyncio.subprocess.DEVNULL,
+                        stdout=log_handle,
+                        stderr=asyncio.subprocess.STDOUT,
+                        start_new_session=True,
+                    )
+            except OSError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                    detail=f"Failed to start capability subprocess: {exc}",
+                ) from exc
+            finally:
+                if not log_handle.closed:
+                    log_handle.close()
+
+            entity = RunEntity(
+                job_id=job_id,
+                capability_id=record.dto.id,
+                status="running",
+                exit_code=None,
+                started_at=datetime.now(UTC),
+                finished_at=None,
             )
-        else:
-            proc = await asyncio.create_subprocess_exec(
-                str(python_exe),
-                str(record.entrypoint_path),
-                cwd=str(job_dir),
-                env=env,
-                stdin=asyncio.subprocess.DEVNULL,
-                stdout=log_handle,
-                stderr=asyncio.subprocess.STDOUT,
-                start_new_session=True,
+            managed = _ManagedRun(
+                entity=entity,
+                job_dir=job_dir,
+                log_path=log_path,
+                process=proc,
+                win_job_handle=win_job_handle,
             )
-    except OSError as exc:
-        log_handle.close()
-        shutil.rmtree(job_dir, ignore_errors=True)
-        log_path.unlink(missing_ok=True)
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to start capability subprocess: {exc}",
-        ) from exc
-    finally:
-        if not log_handle.closed:
-            log_handle.close()
+            _active_runs[job_id] = managed
+            managed.monitor_task = asyncio.create_task(
+                _monitor_run(managed, settings.execution_timeout_seconds)
+            )
+        except BaseException:
+            if proc is not None and proc.returncode is None:
+                with contextlib.suppress(BaseException):
+                    await _terminate_process_group(proc, win_job_handle)
+            if win_job_handle is not None:
+                _close_win_job(win_job_handle)
+            shutil.rmtree(job_dir, ignore_errors=True)
+            log_path.unlink(missing_ok=True)
+            raise
 
-    entity = RunEntity(
-        job_id=job_id,
-        capability_id=record.dto.id,
-        status="running",
-        exit_code=None,
-        started_at=datetime.now(UTC),
-        finished_at=None,
-    )
-    managed = _ManagedRun(
-        entity=entity,
-        job_dir=job_dir,
-        log_path=log_path,
-        process=proc,
-    )
-    _active_runs[job_id] = managed
-    managed.monitor_task = asyncio.create_task(
-        _monitor_run(managed, settings.execution_timeout_seconds)
-    )
     return entity
 
 
@@ -725,7 +943,7 @@ async def kill_run(job_id: str) -> Response:
 
     managed.kill_requested = True
     if managed.process is not None:
-        await _terminate_process_group(managed.process)
+        await _terminate_process_group(managed.process, managed.win_job_handle)
 
     with contextlib.suppress(TimeoutError):
         await asyncio.wait_for(managed.done_event.wait(), timeout=2.0)
