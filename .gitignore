@@ -1,0 +1,157 @@
+# ==============================================================================
+# Capability Launcher — .gitignore
+# Aligned with PROJECT_SETUP.md (FastAPI + React 19 + Docker + Antigravity)
+# ==============================================================================
+
+# ------------------------------------------------------------------------------
+# 1. Environment & Secrets
+# ------------------------------------------------------------------------------
+.env
+.env.*
+.env*.local
+*.pem
+*.key
+
+# Preserve committed example templates
+!.env.example
+!.env.template
+
+# ------------------------------------------------------------------------------
+# 2. Python (Backend — FastAPI, uv, Alembic)
+# ------------------------------------------------------------------------------
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+
+# Packaging & Build
+build/
+dist/
+develop-eggs/
+downloads/
+eggs/
+.eggs/
+*.egg-info/
+.installed.cfg
+*.egg
+MANIFEST
+wheels/
+share/python-wheels/
+
+# Virtual Environments (uv / pip / venv)
+.venv/
+venv/
+env/
+ENV/
+env.bak/
+venv.bak/
+
+# Linters & Formatters (Ruff, Mypy)
+.ruff_cache/
+.mypy_cache/
+.pytype/
+.dmypy.json
+dmypy.json
+
+# Jupyter Notebooks
+.ipynb_checkpoints
+
+# Note: backend/.python-version is tracked per PROJECT_SETUP.md
+
+# ------------------------------------------------------------------------------
+# 3. Frontend & Node (React 19 + TypeScript + Vite + Tailwind)
+# ------------------------------------------------------------------------------
+node_modules/
+dist/
+build/
+out/
+.pnp
+.pnp.js
+
+# Bundler & Tooling Caches
+.vite/
+.turbo/
+.eslintcache
+.parcel-cache
+.rollup.cache/
+
+# Package manager logs
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+lerna-debug.log*
+
+# ------------------------------------------------------------------------------
+# 4. Testing & Quality Gates (pytest, Vitest, Playwright)
+# ------------------------------------------------------------------------------
+# pytest
+.pytest_cache/
+.coverage
+.coverage.*
+coverage.xml
+nosetests.xml
+htmlcov/
+.tox/
+.nox/
+.hypothesis/
+
+# Vitest / Jest / Coverage
+coverage/
+.nyc_output/
+
+# Playwright E2E (PROJECT_SETUP.md section 8)
+playwright-report/
+test-results/
+blob-report/
+
+# ------------------------------------------------------------------------------
+# 5. Infrastructure & Docker (PROJECT_SETUP.md section 6 & 8)
+# ------------------------------------------------------------------------------
+docker-compose.override.yml
+docker-compose.*.override.yml
+*.override.yml
+
+# ------------------------------------------------------------------------------
+# 6. AI Agent Tooling & Antigravity (PROJECT_SETUP.md section 7)
+# Note: .agent/rules/ and .agent/commands/ are tracked in git
+# ------------------------------------------------------------------------------
+.antigravity/
+.gemini/
+.ai/
+brain/
+.system_generated/
+**/.system_generated/
+transcript.jsonl
+transcript_full.jsonl
+**/transcript*.jsonl
+.agent/scratch/
+.agents/scratch/
+**/scratch/
+
+# ------------------------------------------------------------------------------
+# 7. OS & Editor Artifacts
+# ------------------------------------------------------------------------------
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+
+# Windows
+Thumbs.db
+Thumbs.db:encryptable
+ehthumbs.db
+ehthumbs_vista.db
+*.stackdump
+[Dd]esktop.ini
+
+# Editors
+.vscode/*
+!.vscode/settings.json
+!.vscode/tasks.json
+!.vscode/launch.json
+!.vscode/extensions.json
+.idea/
+*.sublime-workspace
+*.sublime-project
