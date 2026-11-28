@@ -1,0 +1,321 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  ApiError,
+  getArtifactUrl,
+  getRun,
+  getRunLogUrl,
+  getRunStreamUrl,
+  isRunExitEventDTO,
+  killRun,
+  listRunArtifacts,
+} from "../api";
+import { StatusBadge } from "../components/StatusBadge";
+import type { ArtifactItemDTO, RunEntity } from "../models";
+import { formatBytes, formatUtcTimestamp, getErrorMessage } from "../schema";
+
+const MAX_LOG_LINES = 2000;
+
+export interface RunMonitorPageProps {
+  capabilityId: string;
+  jobId: string;
+}
+
+export function RunMonitorPage({ capabilityId, jobId }: RunMonitorPageProps) {
+  const [run, setRun] = useState<RunEntity | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [notFound, setNotFound] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [killing, setKilling] = useState(false);
+
+  const [logLines, setLogLines] = useState<string[]>([]);
+  const [streamEnded, setStreamEnded] = useState(false);
+  const [streamWarning, setStreamWarning] = useState<string | null>(null);
+  const [artifacts, setArtifacts] = useState<ArtifactItemDTO[]>([]);
+
+  const logPreRef = useRef<HTMLPreElement | null>(null);
+
+  const refreshArtifacts = useCallback(
+    async (signal?: AbortSignal): Promise<void> => {
+      try {
+        const list = await listRunArtifacts(jobId, signal);
+        setArtifacts(list);
+      } catch (err: unknown) {
+        if (err instanceof DOMException && err.name === "AbortError") {
+          return;
+        }
+      }
+    },
+    [jobId],
+  );
+
+  const fetchRunDetails = useCallback(
+    async (signal?: AbortSignal): Promise<boolean> => {
+      try {
+        const entity = await getRun(jobId, signal);
+        setRun(entity);
+        setNotFound(false);
+        setLoadError(null);
+        return true;
+      } catch (err: unknown) {
+        if (err instanceof DOMException && err.name === "AbortError") {
+          return false;
+        }
+        if (err instanceof ApiError && err.status === 404) {
+          setNotFound(true);
+          setRun(null);
+          setLoadError(err.detail);
+        } else {
+          setLoadError(getErrorMessage(err, "Failed to load run details."));
+        }
+        return false;
+      } finally {
+        setLoading(false);
+      }
+    },
+    [jobId],
+  );
+
+  useEffect(() => {
+    const controller = new AbortController();
+    setLoading(true);
+    setNotFound(false);
+    setLoadError(null);
+    setActionError(null);
+    setLogLines([]);
+    setStreamEnded(false);
+    setStreamWarning(null);
+    setArtifacts([]);
+
+    void (async () => {
+      const ok = await fetchRunDetails(controller.signal);
+      if (ok && !controller.signal.aborted) {
+        await refreshArtifacts(controller.signal);
+      }
+    })();
+
+    return () => {
+      controller.abort();
+    };
+  }, [fetchRunDetails, refreshArtifacts]);
+
+  const hasRun = run !== null;
+
+  useEffect(() => {
+    if (notFound || !hasRun) {
+      return undefined;
+    }
+
+    const source = new EventSource(getRunStreamUrl(jobId));
+    let closedByExit = false;
+
+    source.onmessage = (event: MessageEvent<unknown>) => {
+      if (typeof event.data !== "string") {
+        return;
+      }
+      const line = event.data;
+      setStreamWarning(null);
+      setLogLines((prev) => {
+        const next = [...prev, line];
+        return next.length > MAX_LOG_LINES ? next.slice(next.length - MAX_LOG_LINES) : next;
+      });
+    };
+
+    const handleExit = (event: Event): void => {
+      closedByExit = true;
+      if (event instanceof MessageEvent && typeof event.data === "string") {
+        try {
+          const parsed: unknown = JSON.parse(event.data);
+          if (isRunExitEventDTO(parsed)) {
+            setRun((prev) =>
+              prev !== null
+                ? {
+                    ...prev,
+                    status: parsed.status,
+                    exit_code: parsed.exit_code ?? null,
+                    finished_at: parsed.finished_at,
+                  }
+                : prev,
+            );
+          }
+        } catch {
+          void fetchRunDetails();
+        }
+      }
+      setStreamEnded(true);
+      setStreamWarning(null);
+      source.close();
+      void refreshArtifacts();
+    };
+
+    source.addEventListener("exit", handleExit);
+
+    source.onerror = () => {
+      if (closedByExit || source.readyState === EventSource.CLOSED) {
+        setStreamEnded(true);
+        return;
+      }
+      setStreamWarning("Log stream connection interrupted; waiting for reconnect...");
+    };
+
+    return () => {
+      source.removeEventListener("exit", handleExit);
+      source.close();
+    };
+  }, [jobId, notFound, hasRun, fetchRunDetails, refreshArtifacts]);
+
+  useEffect(() => {
+    const pre = logPreRef.current;
+    if (pre !== null) {
+      pre.scrollTop = pre.scrollHeight;
+    }
+  }, [logLines]);
+
+  async function handleKill(): Promise<void> {
+    if (run === null) {
+      return;
+    }
+    if (!window.confirm(`Kill running job ${run.job_id}?`)) {
+      return;
+    }
+    setKilling(true);
+    setActionError(null);
+    try {
+      await killRun(run.job_id);
+      await fetchRunDetails();
+      await refreshArtifacts();
+    } catch (err: unknown) {
+      setActionError(getErrorMessage(err, "Failed to kill run."));
+    } finally {
+      setKilling(false);
+    }
+  }
+
+  if (loading && run === null) {
+    return <p className="muted-note">Loading run {jobId}...</p>;
+  }
+
+  if (notFound || run === null) {
+    return (
+      <section className="not-found-panel">
+        <h1>Run Not Found</h1>
+        <p>{loadError ?? `Run '${jobId}' was not found.`}</p>
+        <div className="not-found-actions">
+          <a href={`#/capabilities/${encodeURIComponent(capabilityId)}`} className="btn btn-secondary">
+            Back to Capability
+          </a>
+          <a href="#/" className="btn btn-primary">
+            Back to Catalog
+          </a>
+        </div>
+      </section>
+    );
+  }
+
+  const exitCodeLabel =
+    run.exit_code !== null && run.exit_code !== undefined ? String(run.exit_code) : "—";
+
+  return (
+    <div className="run-monitor-page">
+      <div className="breadcrumb-row">
+        <a href={`#/capabilities/${encodeURIComponent(capabilityId)}`} className="back-link">
+          Back to Capability
+        </a>
+      </div>
+
+      <section className="run-header-card">
+        <div className="run-header-top">
+          <div className="run-title-block">
+            <h1 className="mono">{run.job_id}</h1>
+            <StatusBadge status={run.status} live />
+          </div>
+
+          <div className="run-header-actions">
+            {run.status === "running" && (
+              <button
+                type="button"
+                className="btn btn-danger"
+                disabled={killing}
+                onClick={() => {
+                  void handleKill();
+                }}
+              >
+                {killing ? "Killing..." : "Kill"}
+              </button>
+            )}
+            <a
+              href={getRunLogUrl(run.job_id, true)}
+              download={`${run.job_id}.log`}
+              className="btn btn-secondary"
+            >
+              Download .log
+            </a>
+          </div>
+        </div>
+
+        <dl className="metadata-grid">
+          <div>
+            <dt>Capability</dt>
+            <dd className="mono">{run.capability_id}</dd>
+          </div>
+          <div>
+            <dt>Exit Code</dt>
+            <dd className="mono">{exitCodeLabel}</dd>
+          </div>
+          <div>
+            <dt>Started</dt>
+            <dd>{formatUtcTimestamp(run.started_at)}</dd>
+          </div>
+          <div>
+            <dt>Finished</dt>
+            <dd>{formatUtcTimestamp(run.finished_at)}</dd>
+          </div>
+        </dl>
+
+        {actionError !== null && (
+          <div className="error-banner" role="alert">
+            {actionError}
+          </div>
+        )}
+      </section>
+
+      <section className="log-section">
+        <div className="section-heading-row">
+          <h2>Execution Log</h2>
+          <span className="muted-note">
+            {streamEnded ? "Stream closed" : "Streaming live"} (showing up to{" "}
+            {String(MAX_LOG_LINES)} lines)
+          </span>
+        </div>
+
+        {streamWarning !== null && <p className="warning-note">{streamWarning}</p>}
+
+        <pre ref={logPreRef} className="log-viewer" aria-label="Execution log output">
+          {logLines.length > 0 ? logLines.join("\n") : "Waiting for output..."}
+        </pre>
+      </section>
+
+      <section className="artifacts-section">
+        <h2>Output Artifacts</h2>
+        {artifacts.length === 0 ? (
+          <p className="muted-note">No output artifacts generated yet.</p>
+        ) : (
+          <ul className="artifacts-list">
+            {artifacts.map((artifact) => (
+              <li key={artifact.path} className="artifact-row">
+                <a
+                  href={getArtifactUrl(run.job_id, artifact.path)}
+                  download
+                  className="mono-link"
+                >
+                  {artifact.path}
+                </a>
+                <span className="artifact-size">{formatBytes(artifact.size_bytes)}</span>
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
+    </div>
+  );
+}

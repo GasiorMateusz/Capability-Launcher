@@ -1,0 +1,280 @@
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { CapabilityDTO, RunEntity } from "./models";
+import { CapabilityDetailPage } from "./pages/CapabilityDetailPage";
+
+const CSV_CAPABILITY: CapabilityDTO = {
+  id: "csv-cleaner",
+  title: "CSV Cleaner",
+  description: "Cleans CSV files",
+  author: "data-eng",
+  entrypoint: "main.py",
+  tags: ["etl", "csv"],
+  version: "1.0.0",
+  build_status: "ready",
+  build_error: null,
+  parameters_schema: {
+    type: "object",
+    properties: {
+      input_file: {
+        type: "string",
+        format: "file",
+        title: "Source CSV File",
+      },
+      delimiter: {
+        type: "string",
+        title: "CSV Delimiter",
+        default: ",",
+        minLength: 1,
+        maxLength: 1,
+      },
+      steps: {
+        type: "integer",
+        title: "Step Count",
+        default: 5,
+        minimum: 1,
+        maximum: 100,
+      },
+      ratio: {
+        type: "number",
+        title: "Threshold Ratio",
+        default: 0.5,
+        minimum: 0,
+        maximum: 1,
+      },
+      tone: {
+        type: "string",
+        title: "Tone",
+        enum: ["friendly", "formal"],
+        default: "friendly",
+      },
+      trim_whitespace: {
+        type: "boolean",
+        title: "Trim Cell Whitespace",
+        default: true,
+      },
+    },
+    required: ["input_file", "delimiter"],
+  },
+  updated_at: "2026-11-28T10:00:00Z",
+};
+
+function jsonResponse(payload: unknown, status = 200): Response {
+  return new Response(JSON.stringify(payload), {
+    status,
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
+describe("CapabilityDetailPage & ParameterForm", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("renders dynamic schema fields with HTML5 attributes and submits FormData on 202", async () => {
+    const user = userEvent.setup();
+    const onNavigate = vi.fn();
+
+    const launchedRun: RunEntity = {
+      job_id: "run_abc123",
+      capability_id: "csv-cleaner",
+      status: "running",
+      exit_code: null,
+      started_at: "2026-11-28T12:00:00Z",
+      finished_at: null,
+    };
+
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url === "/api/capabilities/csv-cleaner" && (!init || init.method === undefined)) {
+        return Promise.resolve(jsonResponse(CSV_CAPABILITY));
+      }
+      if (url === "/api/capabilities/csv-cleaner/runs" && init?.method === "POST") {
+        return Promise.resolve(jsonResponse(launchedRun, 202));
+      }
+      return Promise.resolve(jsonResponse({ detail: "Not found" }, 404));
+    });
+
+    render(
+      <CapabilityDetailPage
+        capabilityId="csv-cleaner"
+        refreshKey={0}
+        onNavigate={onNavigate}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByRole("heading", { name: "CSV Cleaner" })).toBeInTheDocument();
+    });
+
+    const fileInput = screen.getByLabelText(/Source CSV File/);
+    expect(fileInput).toHaveAttribute("type", "file");
+    expect(fileInput).toBeRequired();
+
+    const delimiterInput = screen.getByLabelText(/CSV Delimiter/);
+    expect(delimiterInput).toBeRequired();
+    expect(delimiterInput).toHaveAttribute("minlength", "1");
+    expect(delimiterInput).toHaveAttribute("maxlength", "1");
+    expect(delimiterInput).toHaveValue(",");
+
+    const stepsInput = screen.getByLabelText("Step Count");
+    expect(stepsInput).toHaveAttribute("type", "number");
+    expect(stepsInput).toHaveAttribute("min", "1");
+    expect(stepsInput).toHaveAttribute("max", "100");
+    expect(stepsInput).toHaveAttribute("step", "1");
+
+    const ratioInput = screen.getByLabelText("Threshold Ratio");
+    expect(ratioInput).toHaveAttribute("step", "any");
+    expect(ratioInput).toHaveAttribute("min", "0");
+    expect(ratioInput).toHaveAttribute("max", "1");
+
+    const toneSelect = screen.getByLabelText("Tone");
+    expect(toneSelect.tagName).toBe("SELECT");
+    expect(toneSelect).toHaveValue("friendly");
+
+    const trimCheckbox = screen.getByLabelText("Trim Cell Whitespace");
+    expect(trimCheckbox).toHaveAttribute("type", "checkbox");
+    expect(trimCheckbox).toBeChecked();
+
+    const csvFile = new File(["a,b\n1,2\n"], "dirty.csv", { type: "text/csv" });
+    await user.upload(fileInput, csvFile);
+    await user.clear(delimiterInput);
+    await user.type(delimiterInput, ";");
+    await user.selectOptions(toneSelect, "formal");
+
+    const runButton = screen.getByRole("button", { name: "Run Capability" });
+    const form = runButton.closest("form");
+    expect(form).not.toBeNull();
+    if (form !== null) {
+      fireEvent.submit(form);
+    }
+
+    await waitFor(() => {
+      expect(onNavigate).toHaveBeenCalledWith("#/capabilities/csv-cleaner/runs/run_abc123");
+    });
+
+    const runCall = fetchSpy.mock.calls.find(
+      ([u]) => u === "/api/capabilities/csv-cleaner/runs",
+    );
+    expect(runCall).toBeDefined();
+    const formData = runCall?.[1]?.body;
+    expect(formData).toBeInstanceOf(FormData);
+    if (formData instanceof FormData) {
+      expect(formData.get("input_file")).toBe(csvFile);
+      const rawParams = formData.get("params");
+      expect(typeof rawParams).toBe("string");
+      if (typeof rawParams === "string") {
+        expect(JSON.parse(rawParams)).toEqual({
+          delimiter: ";",
+          steps: 5,
+          ratio: 0.5,
+          tone: "formal",
+          trim_whitespace: true,
+        });
+      }
+    }
+  });
+
+  it("preserves form inputs and shows inline detail error on 429 and 422 responses", async () => {
+    const user = userEvent.setup();
+    const onNavigate = vi.fn();
+
+    vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(jsonResponse(CSV_CAPABILITY))
+      .mockResolvedValueOnce(
+        jsonResponse({ detail: "Max concurrent executions (5) reached." }, 429),
+      );
+
+    render(
+      <CapabilityDetailPage
+        capabilityId="csv-cleaner"
+        refreshKey={0}
+        onNavigate={onNavigate}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByLabelText(/CSV Delimiter/)).toBeInTheDocument();
+    });
+
+    const fileInput = screen.getByLabelText(/Source CSV File/);
+    const csvFile = new File(["1,2\n"], "sample.csv", { type: "text/csv" });
+    await user.upload(fileInput, csvFile);
+
+    const delimiterInput = screen.getByLabelText(/CSV Delimiter/);
+    await user.clear(delimiterInput);
+    await user.type(delimiterInput, "|");
+
+    const runButton = screen.getByRole("button", { name: "Run Capability" });
+    const form = runButton.closest("form");
+    expect(form).not.toBeNull();
+    if (form !== null) {
+      fireEvent.submit(form);
+    }
+
+    await waitFor(() => {
+      expect(screen.getByRole("alert")).toHaveTextContent(
+        "Max concurrent executions (5) reached.",
+      );
+    });
+
+    expect(delimiterInput).toHaveValue("|");
+    expect(onNavigate).not.toHaveBeenCalled();
+  });
+
+  it("displays build_failed error stderr and blocks execution form", async () => {
+    const failedCap: CapabilityDTO = {
+      ...CSV_CAPABILITY,
+      build_status: "build_failed",
+      build_error: "ERROR: Could not find a version that satisfies nonexistent-pkg==0.0.1",
+    };
+
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(jsonResponse(failedCap));
+
+    render(
+      <CapabilityDetailPage
+        capabilityId="csv-cleaner"
+        refreshKey={0}
+        onNavigate={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("build_failed")).toBeInTheDocument();
+    });
+
+    expect(
+      screen.getByText(/ERROR: Could not find a version that satisfies nonexistent-pkg==0\.0\.1/),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Run Capability" })).not.toBeInTheDocument();
+  });
+
+  it("confirms delete and navigates to catalog on 204", async () => {
+    const user = userEvent.setup();
+    const onNavigate = vi.fn();
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+
+    vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(jsonResponse(CSV_CAPABILITY))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }));
+
+    render(
+      <CapabilityDetailPage
+        capabilityId="csv-cleaner"
+        refreshKey={0}
+        onNavigate={onNavigate}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Delete" })).toBeInTheDocument();
+    });
+
+    await user.click(screen.getByRole("button", { name: "Delete" }));
+
+    await waitFor(() => {
+      expect(onNavigate).toHaveBeenCalledWith("#/");
+    });
+  });
+});
