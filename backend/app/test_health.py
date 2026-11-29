@@ -15,6 +15,7 @@ def test_get_settings_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
     for var in (
         "DATA_DIR",
         "MAX_CONCURRENT_EXECUTIONS",
+        "MAX_QUEUED_RUNS",
         "EXECUTION_TIMEOUT_SECONDS",
         "BUILD_TIMEOUT_SECONDS",
         "MAX_UPLOAD_SIZE_MB",
@@ -31,6 +32,7 @@ def test_get_settings_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
 
     assert settings.data_dir == Path("/data")
     assert settings.max_concurrent_executions == 5
+    assert settings.max_queued_runs == 50
     assert settings.execution_timeout_seconds == 1800
     assert settings.build_timeout_seconds == 300
     assert settings.max_upload_size_mb == 50
@@ -45,6 +47,7 @@ def test_get_settings_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_get_settings_overrides(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setenv("DATA_DIR", str(tmp_path))
     monkeypatch.setenv("MAX_CONCURRENT_EXECUTIONS", "8")
+    monkeypatch.setenv("MAX_QUEUED_RUNS", "12")
     monkeypatch.setenv("EXECUTION_TIMEOUT_SECONDS", "60")
     monkeypatch.setenv("BUILD_TIMEOUT_SECONDS", "120")
     monkeypatch.setenv("MAX_UPLOAD_SIZE_MB", "10")
@@ -59,6 +62,7 @@ def test_get_settings_overrides(monkeypatch: pytest.MonkeyPatch, tmp_path: Path)
 
     assert settings.data_dir == tmp_path
     assert settings.max_concurrent_executions == 8
+    assert settings.max_queued_runs == 12
     assert settings.execution_timeout_seconds == 60
     assert settings.build_timeout_seconds == 120
     assert settings.max_upload_size_mb == 10

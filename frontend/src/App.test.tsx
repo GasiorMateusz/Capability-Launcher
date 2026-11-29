@@ -30,7 +30,15 @@ describe("App", () => {
         return Promise.resolve(jsonResponse([]));
       }
       if (url === "/api/runs") {
-        return Promise.resolve(jsonResponse({ items: [], active_count: 0, max_concurrent: 5 }));
+        return Promise.resolve(
+          jsonResponse({
+            items: [],
+            active_count: 0,
+            max_concurrent: 5,
+            queued_count: 0,
+            max_queued: 50,
+          }),
+        );
       }
       return Promise.resolve(jsonResponse({ detail: "Not found" }, 404));
     });
@@ -58,7 +66,15 @@ describe("App", () => {
         return Promise.resolve(jsonResponse([]));
       }
       if (url === "/api/runs") {
-        return Promise.resolve(jsonResponse({ items: [], active_count: 0, max_concurrent: 5 }));
+        return Promise.resolve(
+          jsonResponse({
+            items: [],
+            active_count: 0,
+            max_concurrent: 5,
+            queued_count: 0,
+            max_queued: 50,
+          }),
+        );
       }
       return Promise.resolve(jsonResponse({ detail: "Not found" }, 404));
     });
@@ -96,7 +112,15 @@ describe("App", () => {
         return Promise.resolve(jsonResponse([]));
       }
       if (url === "/api/runs") {
-        return Promise.resolve(jsonResponse({ items: [], active_count: 0, max_concurrent: 5 }));
+        return Promise.resolve(
+          jsonResponse({
+            items: [],
+            active_count: 0,
+            max_concurrent: 5,
+            queued_count: 0,
+            max_queued: 50,
+          }),
+        );
       }
       return Promise.resolve(jsonResponse({ detail: "Not found" }, 404));
     });

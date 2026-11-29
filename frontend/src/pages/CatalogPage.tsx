@@ -112,8 +112,9 @@ export function CatalogPage({ refreshKey }: CatalogPageProps) {
     });
   }, [capabilities, searchQuery, selectedTag]);
 
-  async function handleKillRun(jobId: string): Promise<void> {
-    if (!window.confirm(`Kill running job ${jobId}?`)) {
+  async function handleKillRun(jobId: string, isQueued: boolean): Promise<void> {
+    const prompt = isQueued ? `Cancel queued job ${jobId}?` : `Kill running job ${jobId}?`;
+    if (!window.confirm(prompt)) {
       return;
     }
     setKillingJobId(jobId);
@@ -122,18 +123,22 @@ export function CatalogPage({ refreshKey }: CatalogPageProps) {
       await killRun(jobId);
       await loadRuns();
     } catch (err: unknown) {
-      setRunsError(getErrorMessage(err, `Failed to kill run ${jobId}.`));
+      setRunsError(
+        getErrorMessage(err, `Failed to ${isQueued ? "cancel" : "kill"} run ${jobId}.`),
+      );
     } finally {
       setKillingJobId(null);
     }
   }
 
   const activeRuns = useMemo(
-    () => (runsData?.items ?? []).filter((run) => run.status === "running"),
+    () =>
+      (runsData?.items ?? []).filter((run) => run.status === "running" || run.status === "queued"),
     [runsData],
   );
   const finishedRuns = useMemo(
-    () => (runsData?.items ?? []).filter((run) => run.status !== "running"),
+    () =>
+      (runsData?.items ?? []).filter((run) => run.status !== "running" && run.status !== "queued"),
     [runsData],
   );
 
@@ -152,8 +157,13 @@ export function CatalogPage({ refreshKey }: CatalogPageProps) {
         <summary className="runs-panel-summary">
           <span>Runs</span>
           {runsData !== null ? (
-            <span className="runs-capacity">
-              {String(runsData.active_count)} / {String(runsData.max_concurrent)} active
+            <span className="runs-capacity-group">
+              <span className="runs-capacity">
+                {String(runsData.active_count)} / {String(runsData.max_concurrent)} active
+              </span>
+              <span className="runs-capacity">
+                {String(runsData.queued_count)} / {String(runsData.max_queued)} queued
+              </span>
             </span>
           ) : (
             <span className="runs-capacity">{runsLoading ? "Loading..." : "Unavailable"}</span>
@@ -173,33 +183,44 @@ export function CatalogPage({ refreshKey }: CatalogPageProps) {
             <div className="runs-sections">
               {activeRuns.length > 0 && (
                 <div>
-                  <h3>Active Runs</h3>
+                  <h3>Active &amp; Queued Runs</h3>
                   <ul className="runs-list">
-                    {activeRuns.map((run) => (
-                      <li key={run.job_id} className="run-row">
-                        <div className="run-row-main">
-                          <a
-                            href={`#/capabilities/${encodeURIComponent(run.capability_id)}/runs/${encodeURIComponent(run.job_id)}`}
-                            className="mono-link"
+                    {activeRuns.map((run) => {
+                      const isQueued = run.status === "queued";
+                      return (
+                        <li key={run.job_id} className="run-row">
+                          <div className="run-row-main">
+                            <a
+                              href={`#/capabilities/${encodeURIComponent(run.capability_id)}/runs/${encodeURIComponent(run.job_id)}`}
+                              className="mono-link"
+                            >
+                              {run.job_id}
+                            </a>
+                            <span className="run-capability-id">{run.capability_id}</span>
+                            <StatusBadge status={run.status} live={false} />
+                            <span className="run-time">
+                              {formatUtcTimestamp(run.started_at ?? run.queued_at)}
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            className="btn btn-danger btn-sm"
+                            disabled={killingJobId === run.job_id}
+                            onClick={() => {
+                              void handleKillRun(run.job_id, isQueued);
+                            }}
                           >
-                            {run.job_id}
-                          </a>
-                          <span className="run-capability-id">{run.capability_id}</span>
-                          <StatusBadge status={run.status} live={false} />
-                          <span className="run-time">{formatUtcTimestamp(run.started_at)}</span>
-                        </div>
-                        <button
-                          type="button"
-                          className="btn btn-danger btn-sm"
-                          disabled={killingJobId === run.job_id}
-                          onClick={() => {
-                            void handleKillRun(run.job_id);
-                          }}
-                        >
-                          {killingJobId === run.job_id ? "Killing..." : "Kill"}
-                        </button>
-                      </li>
-                    ))}
+                            {killingJobId === run.job_id
+                              ? isQueued
+                                ? "Cancelling..."
+                                : "Killing..."
+                              : isQueued
+                                ? "Cancel"
+                                : "Kill"}
+                          </button>
+                        </li>
+                      );
+                    })}
                   </ul>
                 </div>
               )}
@@ -224,7 +245,9 @@ export function CatalogPage({ refreshKey }: CatalogPageProps) {
                               exit {String(run.exit_code)}
                             </span>
                           )}
-                          <span className="run-time">{formatUtcTimestamp(run.started_at)}</span>
+                          <span className="run-time">
+                            {formatUtcTimestamp(run.started_at ?? run.queued_at)}
+                          </span>
                         </div>
                       </li>
                     ))}

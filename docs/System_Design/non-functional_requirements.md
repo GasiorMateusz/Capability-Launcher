@@ -13,7 +13,7 @@
 - **Out-of-the-Box Startup**: No external databases, cloud accounts, or mandatory `.env` files. Seeded stdlib-only example capabilities ensure offline first-boot readiness.
 
 ## 4. Guardrails & Retention
-- **Concurrency & Timeouts**: Enforce `MAX_CONCURRENT_EXECUTIONS` (`429` when full) and `EXECUTION_TIMEOUT_SECONDS`.
+- **Concurrency & Timeouts**: Enforce `MAX_CONCURRENT_EXECUTIONS` with bounded FIFO queueing (`MAX_QUEUED_RUNS`, `429` when both are full) and `EXECUTION_TIMEOUT_SECONDS` (measured from `started_at`).
 - **Path & Archive Safety**: Validate resolved paths (`Path.resolve().is_relative_to(...)`), reject symlinks, and enforce zip-bomb bounds (`100 MiB` uncompressed, `1000` entries) and `MAX_UPLOAD_SIZE_MB`.
 - **Input Validation**: Validate parameters natively via Pydantic `create_model` before spawning; never interpolate user inputs into shell commands.
 - **Bounded Retention**: Cap finished runs in memory (`collections.deque(maxlen=MAX_FINISHED_RUNS)`) and prune prior-lifecycle `logs/` and `runs/` on startup.

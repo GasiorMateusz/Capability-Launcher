@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import ctypes
+import io
 import json
 import os
 import zipfile
@@ -350,6 +351,7 @@ async def test_concurrency_limit_and_artifact_traversal(
     (cap_dir / "main.py").write_text("print('ok')\n", encoding="utf-8")
     monkeypatch.setenv("DATA_DIR", str(data_dir))
     monkeypatch.setenv("MAX_CONCURRENT_EXECUTIONS", "1")
+    monkeypatch.setenv("MAX_QUEUED_RUNS", "0")
 
     record = _make_record(cap_dir, "Slow-Cap")
     monkeypatch.setattr(
@@ -379,6 +381,8 @@ async def test_concurrency_limit_and_artifact_traversal(
         assert r_list.status_code == 200
         assert r_list.json()["active_count"] == 1
         assert r_list.json()["max_concurrent"] == 1
+        assert r_list.json()["queued_count"] == 0
+        assert r_list.json()["max_queued"] == 0
 
         # Artifact traversal checks
         r_trav_1 = await client.get(f"/api/runs/{job_id}/artifacts/%2e%2e/params.json")
@@ -705,6 +709,7 @@ async def test_concurrent_start_run_respects_max_concurrent(
     (cap_dir / "main.py").write_text("print('ok')\n", encoding="utf-8")
     monkeypatch.setenv("DATA_DIR", str(data_dir))
     monkeypatch.setenv("MAX_CONCURRENT_EXECUTIONS", "1")
+    monkeypatch.setenv("MAX_QUEUED_RUNS", "0")
 
     record = _make_record(cap_dir, "race-cap")
     monkeypatch.setattr("app.runs.get_capability_record", lambda _cid: record)
@@ -933,3 +938,313 @@ async def test_integration_sanitized_environment(
         assert "SUPER_SECRET_API_TOKEN" not in child_env
         assert child_env["PYTHONUNBUFFERED"] == "1"
         assert Path(child_env["CAPABILITY_PARAMS_FILE"]).name == "params.json"
+
+
+async def test_background_queue_fifo_and_capacity_limit(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    data_dir = tmp_path / "data"
+    cap_dir = tmp_path / "cap"
+    cap_dir.mkdir(parents=True, exist_ok=True)
+    (cap_dir / "main.py").write_text("print('ok')\n", encoding="utf-8")
+    monkeypatch.setenv("DATA_DIR", str(data_dir))
+    monkeypatch.setenv("MAX_CONCURRENT_EXECUTIONS", "1")
+    monkeypatch.setenv("MAX_QUEUED_RUNS", "2")
+
+    schema = {
+        "type": "object",
+        "properties": {"seq": {"type": "integer"}},
+        "required": ["seq"],
+    }
+    record = _make_record(cap_dir, "queue-cap", parameters_schema=schema)
+    monkeypatch.setattr("app.runs.get_capability_record", lambda _cid: record)
+
+    spawned_order: list[int] = []
+    fake_procs: list[_FakeProcess] = []
+
+    async def _fake_exec(*_args: object, **kwargs: object) -> _FakeProcess:
+        cwd = Path(str(kwargs["cwd"]))
+        params = json.loads((cwd / "params.json").read_text(encoding="utf-8"))
+        spawned_order.append(int(params["seq"]))
+        proc = _FakeProcess(pid=71000 + len(fake_procs), delay=5.0)
+        fake_procs.append(proc)
+        return proc
+
+    monkeypatch.setattr("app.runs.asyncio.create_subprocess_exec", _fake_exec)
+
+    app = create_app()
+    async with _async_client(app) as client:
+        r1 = await client.post("/api/capabilities/queue-cap/runs", data={"params": '{"seq": 1}'})
+        r2 = await client.post("/api/capabilities/queue-cap/runs", data={"params": '{"seq": 2}'})
+        r3 = await client.post("/api/capabilities/queue-cap/runs", data={"params": '{"seq": 3}'})
+        r4 = await client.post("/api/capabilities/queue-cap/runs", data={"params": '{"seq": 4}'})
+
+        assert r1.status_code == 202
+        assert r1.json()["status"] == "running"
+        assert r1.json()["started_at"] is not None
+
+        assert r2.status_code == 202
+        assert r2.json()["status"] == "queued"
+        assert r2.json()["queued_at"] is not None
+        assert r2.json()["started_at"] is None
+
+        assert r3.status_code == 202
+        assert r3.json()["status"] == "queued"
+        assert r3.json()["queued_at"] is not None
+        assert r3.json()["started_at"] is None
+
+        assert r4.status_code == 429
+        assert spawned_order == [1]
+
+        listed = (await client.get("/api/runs")).json()
+        assert listed["active_count"] == 1
+        assert listed["max_concurrent"] == 1
+        assert listed["queued_count"] == 2
+        assert listed["max_queued"] == 2
+
+        # Finish run 1 -> run 2 starts automatically
+        fake_procs[0].terminate()
+        for _ in range(40):
+            if len(spawned_order) == 2:
+                break
+            await asyncio.sleep(0.02)
+        assert spawned_order == [1, 2]
+
+        run2_state = (await client.get(f"/api/runs/{r2.json()['job_id']}")).json()
+        assert run2_state["status"] == "running"
+        assert run2_state["started_at"] is not None
+
+        # Finish run 2 -> run 3 starts automatically
+        fake_procs[1].terminate()
+        for _ in range(40):
+            if len(spawned_order) == 3:
+                break
+            await asyncio.sleep(0.02)
+        assert spawned_order == [1, 2, 3]
+
+        fake_procs[2].terminate()
+        for _ in range(40):
+            run3_state = (await client.get(f"/api/runs/{r3.json()['job_id']}")).json()
+            if run3_state["status"] != "running":
+                break
+            await asyncio.sleep(0.02)
+
+        final_list = (await client.get("/api/runs")).json()
+        assert final_list["active_count"] == 0
+        assert final_list["queued_count"] == 0
+
+
+async def test_cancel_queued_run_and_sse_exit_event(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    data_dir = tmp_path / "data"
+    cap_dir = tmp_path / "cap"
+    cap_dir.mkdir(parents=True, exist_ok=True)
+    (cap_dir / "main.py").write_text("print('ok')\n", encoding="utf-8")
+    monkeypatch.setenv("DATA_DIR", str(data_dir))
+    monkeypatch.setenv("MAX_CONCURRENT_EXECUTIONS", "1")
+    monkeypatch.setenv("MAX_QUEUED_RUNS", "2")
+
+    record = _make_record(cap_dir, "cancel-queue-cap")
+    monkeypatch.setattr("app.runs.get_capability_record", lambda _cid: record)
+
+    fake_procs: list[_FakeProcess] = []
+
+    async def _fake_exec(*_args: object, **_kwargs: object) -> _FakeProcess:
+        proc = _FakeProcess(pid=72000 + len(fake_procs), delay=5.0)
+        fake_procs.append(proc)
+        return proc
+
+    monkeypatch.setattr("app.runs.asyncio.create_subprocess_exec", _fake_exec)
+
+    app = create_app()
+    async with _async_client(app) as client:
+        r1 = await client.post("/api/capabilities/cancel-queue-cap/runs", data={"params": "{}"})
+        r2 = await client.post("/api/capabilities/cancel-queue-cap/runs", data={"params": "{}"})
+        assert r1.status_code == 202
+        assert r2.status_code == 202
+        queued_job_id = r2.json()["job_id"]
+        assert r2.json()["status"] == "queued"
+        assert len(fake_procs) == 1
+
+        received_chunks: list[str] = []
+
+        async def _consume_sse() -> None:
+            async with client.stream("GET", f"/api/runs/{queued_job_id}/stream") as sse_resp:
+                assert sse_resp.status_code == 200
+                async for line in sse_resp.aiter_lines():
+                    received_chunks.append(line)
+
+        sse_task = asyncio.create_task(_consume_sse())
+        await asyncio.sleep(0.1)
+
+        del_resp = await client.delete(f"/api/runs/{queued_job_id}")
+        assert del_resp.status_code == 204
+        assert len(fake_procs) == 1
+
+        await asyncio.wait_for(sse_task, timeout=2.0)
+        joined = "\n".join(received_chunks)
+        assert "event: exit" in joined
+        assert '"status":"killed"' in joined
+
+        run2_after = (await client.get(f"/api/runs/{queued_job_id}")).json()
+        assert run2_after["status"] == "killed"
+        assert run2_after["started_at"] is None
+        assert run2_after["finished_at"] is not None
+        assert runs.has_active_runs("cancel-queue-cap") is True
+
+        # Clean up active run 1 -> cancelled run 2 must not be spawned
+        fake_procs[0].terminate()
+        await asyncio.sleep(0.05)
+        assert len(fake_procs) == 1
+        assert runs.has_active_runs("cancel-queue-cap") is False
+
+
+async def test_sse_streams_from_queued_through_execution_to_exit(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    data_dir = tmp_path / "data"
+    cap_dir = tmp_path / "cap"
+    cap_dir.mkdir(parents=True, exist_ok=True)
+    (cap_dir / "main.py").write_text("print('ok')\n", encoding="utf-8")
+    monkeypatch.setenv("DATA_DIR", str(data_dir))
+    monkeypatch.setenv("MAX_CONCURRENT_EXECUTIONS", "1")
+    monkeypatch.setenv("MAX_QUEUED_RUNS", "2")
+
+    record = _make_record(cap_dir, "sse-queue-cap")
+    monkeypatch.setattr("app.runs.get_capability_record", lambda _cid: record)
+
+    fake_procs: list[_FakeProcess] = []
+
+    async def _fake_exec(*_args: object, **kwargs: object) -> _FakeProcess:
+        stdout_handle = kwargs.get("stdout")
+        if len(fake_procs) == 1 and isinstance(stdout_handle, io.BufferedIOBase):
+            stdout_handle.write(b"queued-run-output\n")
+            stdout_handle.flush()
+            proc = _FakeProcess(pid=73001, returncode=0, delay=0.05)
+        else:
+            proc = _FakeProcess(pid=73000, delay=5.0)
+        fake_procs.append(proc)
+        return proc
+
+    monkeypatch.setattr("app.runs.asyncio.create_subprocess_exec", _fake_exec)
+
+    app = create_app()
+    async with _async_client(app) as client:
+        r1 = await client.post("/api/capabilities/sse-queue-cap/runs", data={"params": "{}"})
+        r2 = await client.post("/api/capabilities/sse-queue-cap/runs", data={"params": "{}"})
+        assert r1.status_code == 202
+        assert r2.status_code == 202
+        queued_job_id = r2.json()["job_id"]
+
+        received_lines: list[str] = []
+
+        async def _consume_sse() -> None:
+            async with client.stream("GET", f"/api/runs/{queued_job_id}/stream") as sse_resp:
+                assert sse_resp.status_code == 200
+                async for line in sse_resp.aiter_lines():
+                    received_lines.append(line)
+
+        sse_task = asyncio.create_task(_consume_sse())
+        await asyncio.sleep(0.1)
+
+        # Finish active run 1 -> queued run 2 starts, writes output, and completes
+        fake_procs[0].terminate()
+        await asyncio.wait_for(sse_task, timeout=2.0)
+
+        joined = "\n".join(received_lines)
+        assert ": queued" in joined
+        assert "data: queued-run-output" in joined
+        assert "event: exit" in joined
+        assert '"status":"completed"' in joined
+
+
+async def test_execution_timeout_measured_from_started_at_not_queued_at(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    data_dir = tmp_path / "data"
+    cap_dir = tmp_path / "cap"
+    cap_dir.mkdir(parents=True, exist_ok=True)
+    (cap_dir / "main.py").write_text("print('ok')\n", encoding="utf-8")
+    monkeypatch.setenv("DATA_DIR", str(data_dir))
+    monkeypatch.setenv("MAX_CONCURRENT_EXECUTIONS", "1")
+    monkeypatch.setenv("MAX_QUEUED_RUNS", "2")
+    monkeypatch.setenv("EXECUTION_TIMEOUT_SECONDS", "1")
+
+    record = _make_record(cap_dir, "timeout-scope-cap")
+    monkeypatch.setattr("app.runs.get_capability_record", lambda _cid: record)
+
+    fake_procs: list[_FakeProcess] = []
+
+    async def _fake_exec(*_args: object, **_kwargs: object) -> _FakeProcess:
+        delay = 5.0 if len(fake_procs) == 0 else 0.25
+        proc = _FakeProcess(pid=74000 + len(fake_procs), returncode=0, delay=delay)
+        fake_procs.append(proc)
+        return proc
+
+    monkeypatch.setattr("app.runs.asyncio.create_subprocess_exec", _fake_exec)
+
+    app = create_app()
+    async with _async_client(app) as client:
+        r1 = await client.post("/api/capabilities/timeout-scope-cap/runs", data={"params": "{}"})
+        r2 = await client.post("/api/capabilities/timeout-scope-cap/runs", data={"params": "{}"})
+        assert r1.status_code == 202
+        assert r2.status_code == 202
+        job2_id = r2.json()["job_id"]
+
+        # Wait for run 1 to time out after ~1s; run 2 then starts (>1s after its queued_at)
+        # and runs for 0.25s, completing cleanly instead of timing out from queued_at.
+        run2_info: dict[str, Any] = {}
+        for _ in range(60):
+            run2_info = (await client.get(f"/api/runs/{job2_id}")).json()
+            if run2_info["status"] not in {"queued", "running"}:
+                break
+            await asyncio.sleep(0.05)
+
+        assert run2_info["status"] == "completed"
+        queued_dt = datetime.fromisoformat(run2_info["queued_at"])
+        started_dt = datetime.fromisoformat(run2_info["started_at"])
+        assert (started_dt - queued_dt).total_seconds() >= 0.8
+
+
+async def test_shutdown_cancels_queued_runs_without_spawning(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    data_dir = tmp_path / "data"
+    cap_dir = tmp_path / "cap"
+    cap_dir.mkdir(parents=True, exist_ok=True)
+    (cap_dir / "main.py").write_text("print('ok')\n", encoding="utf-8")
+    monkeypatch.setenv("DATA_DIR", str(data_dir))
+    monkeypatch.setenv("MAX_CONCURRENT_EXECUTIONS", "1")
+    monkeypatch.setenv("MAX_QUEUED_RUNS", "2")
+
+    record = _make_record(cap_dir, "shutdown-queue-cap")
+    monkeypatch.setattr("app.runs.get_capability_record", lambda _cid: record)
+
+    spawned_caps: list[_FakeProcess] = []
+
+    async def _fake_exec(*args: object, **_kwargs: object) -> _FakeProcess:
+        if args and Path(str(args[0])).stem.lower() == "taskkill":
+            return _FakeProcess(pid=79999, returncode=0)
+        proc = _FakeProcess(pid=75000 + len(spawned_caps), delay=5.0)
+        spawned_caps.append(proc)
+        return proc
+
+    monkeypatch.setattr("app.runs.asyncio.create_subprocess_exec", _fake_exec)
+
+    app = create_app()
+    async with _async_client(app) as client:
+        r1 = await client.post("/api/capabilities/shutdown-queue-cap/runs", data={"params": "{}"})
+        r2 = await client.post("/api/capabilities/shutdown-queue-cap/runs", data={"params": "{}"})
+        assert r1.status_code == 202
+        assert r2.status_code == 202
+        assert r2.json()["status"] == "queued"
+        queued_job_id = r2.json()["job_id"]
+
+    # Lifespan exited -> shutdown ran -> queued job never spawned and marked killed
+    assert len(spawned_caps) == 1
+    queued_managed = runs._get_finished_run(queued_job_id)
+    assert queued_managed is not None
+    assert queued_managed.entity.status == "killed"
+    assert queued_managed.entity.started_at is None
+    assert queued_managed.entity.finished_at is not None

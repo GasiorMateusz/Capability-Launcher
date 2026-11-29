@@ -98,7 +98,7 @@ export interface paths {
         };
         /**
          * List Runs
-         * @description List active and bounded finished runs sorted newest started_at first.
+         * @description List active, queued, and bounded finished runs sorted newest first.
          */
         get: operations["list_runs_api_runs_get"];
         put?: never;
@@ -120,7 +120,7 @@ export interface paths {
         put?: never;
         /**
          * Start Run
-         * @description Validate inputs, stage files, and spawn an isolated capability subprocess.
+         * @description Validate inputs, stage files, and spawn or queue an isolated capability subprocess.
          */
         post: operations["start_run_api_capabilities__capability_id__runs_post"];
         delete?: never;
@@ -145,7 +145,7 @@ export interface paths {
         post?: never;
         /**
          * Kill Run
-         * @description Terminate a running job's process group cleanly within < 1 second.
+         * @description Cancel a queued job or terminate a running job's process group cleanly.
          */
         delete: operations["kill_run_api_runs__job_id__delete"];
         options?: never;
@@ -323,14 +323,13 @@ export interface components {
              * Status
              * @enum {string}
              */
-            status: "running" | "completed" | "failed" | "killed" | "timed_out";
+            status: "queued" | "running" | "completed" | "failed" | "killed" | "timed_out";
             /** Exit Code */
             exit_code?: number | null;
-            /**
-             * Started At
-             * Format: date-time
-             */
-            started_at: string;
+            /** Queued At */
+            queued_at?: string | null;
+            /** Started At */
+            started_at?: string | null;
             /** Finished At */
             finished_at?: string | null;
         };
@@ -345,6 +344,10 @@ export interface components {
             active_count: number;
             /** Max Concurrent */
             max_concurrent: number;
+            /** Queued Count */
+            queued_count: number;
+            /** Max Queued */
+            max_queued: number;
         };
         /** ValidationError */
         ValidationError: {

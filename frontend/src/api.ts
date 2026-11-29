@@ -36,6 +36,7 @@ function isBuildStatus(value: unknown): value is BuildStatus {
 
 function isRunStatus(value: unknown): value is RunStatus {
   return (
+    value === "queued" ||
     value === "running" ||
     value === "completed" ||
     value === "failed" ||
@@ -82,13 +83,16 @@ export function isRunEntity(value: unknown): value is RunEntity {
     return false;
   }
   const exitCode = value.exit_code;
+  const queuedAt = value.queued_at;
+  const startedAt = value.started_at;
   const finishedAt = value.finished_at;
   return (
     typeof value.job_id === "string" &&
     typeof value.capability_id === "string" &&
     isRunStatus(value.status) &&
     (exitCode === undefined || exitCode === null || typeof exitCode === "number") &&
-    typeof value.started_at === "string" &&
+    (queuedAt === undefined || queuedAt === null || typeof queuedAt === "string") &&
+    (startedAt === undefined || startedAt === null || typeof startedAt === "string") &&
     (finishedAt === undefined || finishedAt === null || typeof finishedAt === "string")
   );
 }
@@ -101,7 +105,9 @@ export function isRunListResponseDTO(value: unknown): value is RunListResponseDT
     Array.isArray(value.items) &&
     value.items.every(isRunEntity) &&
     typeof value.active_count === "number" &&
-    typeof value.max_concurrent === "number"
+    typeof value.max_concurrent === "number" &&
+    typeof value.queued_count === "number" &&
+    typeof value.max_queued === "number"
   );
 }
 

@@ -55,7 +55,7 @@ All timestamps are UTC ISO-8601. No authentication is required (internal prototy
 - **Response (`201 Created` new / `200 OK` update):** `CapabilityDTO` with `build_status: "ready"` (stdlib-only) or `"building"` (async `pip` install).
 - **Errors:**
   - `400 Bad Request` — Invalid `.zip`, path traversal (`../` or absolute), symlinks, zip-bomb threshold exceeded (`> 100 MiB` uncompressed or `> 1000` entries), or missing root `manifest.json`.
-  - `409 Conflict` — Active `running` jobs exist for this capability ID, or capability is currently `building`.
+  - `409 Conflict` — Active `running` or `queued` jobs exist for this capability ID, or capability is currently `building`.
   - `413 Payload Too Large` — Exceeds `MAX_UPLOAD_SIZE_MB` (default `50`).
   - `422 Unprocessable Entity` — `manifest.json` JSON/schema/ID error, invalid `parameters_schema` (non-object), or missing `entrypoint` file.
   - *(All `400`/`409`/`413`/`422` failures leave zero partial files in `<DATA_DIR>` or catalog state.)*
@@ -63,7 +63,7 @@ All timestamps are UTC ISO-8601. No authentication is required (internal prototy
 #### `DELETE /api/capabilities/{id}`
 - **Purpose:** Remove capability from catalog and delete its directory and `venv` from `<DATA_DIR>`.
 - **Response:** `204 No Content`.
-- **Errors:** `404`, `409 Conflict` (active `running` jobs exist or capability is `building`).
+- **Errors:** `404`, `409 Conflict` (active `running` or `queued` jobs exist or capability is `building`).
 
 #### `GET /api/capabilities/{id}/export`
 - **Purpose:** Download the stored `package.zip` directly via FastAPI `FileResponse`.
@@ -75,36 +75,36 @@ All timestamps are UTC ISO-8601. No authentication is required (internal prototy
 ### 2.3 Runs (Execution, Streaming & Artifacts)
 
 #### `GET /api/runs`
-- **Purpose:** List global runs (`running`, `completed`, `failed`, `killed`, `timed_out`) sorted newest `started_at` first, with active capacity summary (`active_count`, `max_concurrent`; finished runs bounded by `deque(maxlen=MAX_FINISHED_RUNS)`).
+- **Purpose:** List global runs (`queued`, `running`, `completed`, `failed`, `killed`, `timed_out`) sorted newest first, with active and queue capacity summary (`active_count`, `max_concurrent`, `queued_count`, `max_queued`; finished runs bounded by `deque(maxlen=MAX_FINISHED_RUNS)`).
 - **Response (`200 OK`):**
   ```json
   {
-    "items": [{"job_id": "run_9f8e", "capability_id": "csv-cleaner", "status": "running", "exit_code": null, "started_at": "...", "finished_at": null}],
-    "active_count": 2, "max_concurrent": 5
+    "items": [{"job_id": "run_9f8e", "capability_id": "csv-cleaner", "status": "running", "exit_code": null, "queued_at": null, "started_at": "...", "finished_at": null}],
+    "active_count": 2, "max_concurrent": 5, "queued_count": 0, "max_queued": 50
   }
   ```
 
 #### `POST /api/capabilities/{id}/runs`
-- **Purpose:** Validate inputs against `parameters_schema` (via Pydantic `create_model`), check `active_count < MAX_CONCURRENT_EXECUTIONS`, pre-create `<job_dir>/input/` & `output/`, stage uploaded files, write `<job_dir>/params.json`, and spawn immediately.
+- **Purpose:** Validate inputs against `parameters_schema` (via Pydantic `create_model`), pre-create `<job_dir>/input/` & `output/`, stage uploaded files, write `<job_dir>/params.json`, and either spawn immediately if `active_count < MAX_CONCURRENT_EXECUTIONS` (`status: "running"`) or enqueue into the bounded FIFO queue if `queued_count < MAX_QUEUED_RUNS` (`status: "queued"`).
 - **Request (`multipart/form-data`):** `params` (JSON object string, default `"{}"`), `<field_name>` (optional file uploads capped at `MAX_UPLOAD_SIZE_MB` per file).
-- **Response (`202 Accepted`):** `RunEntity` (`status: "running"`).
-- **Errors:** `404`, `409` (`build_status != "ready"` or required `venv` missing), `413` (uploaded file exceeds `MAX_UPLOAD_SIZE_MB`), `422` (schema/file validation failed), `429 Too Many Requests` (`MAX_CONCURRENT_EXECUTIONS` reached).
+- **Response (`202 Accepted`):** `RunEntity` (`status: "running"` or `"queued"`).
+- **Errors:** `404`, `409` (`build_status != "ready"` or required `venv` missing), `413` (uploaded file exceeds `MAX_UPLOAD_SIZE_MB`), `422` (schema/file validation failed), `429 Too Many Requests` (both `MAX_CONCURRENT_EXECUTIONS` and `MAX_QUEUED_RUNS` reached).
 
 #### `GET /api/runs/{job_id}`
 - **Purpose:** Get `RunEntity` status, timestamps, and `exit_code`.
 - **Response (`200 OK`):**
   ```json
-  {"job_id": "run_1a2b", "capability_id": "csv-cleaner", "status": "completed", "exit_code": 0, "started_at": "...", "finished_at": "..."}
+  {"job_id": "run_1a2b", "capability_id": "csv-cleaner", "status": "completed", "exit_code": 0, "queued_at": null, "started_at": "...", "finished_at": "..."}
   ```
 - **Errors:** `404`.
 
 #### `DELETE /api/runs/{job_id}`
-- **Purpose:** Kill a `running` job (`SIGTERM` → `SIGKILL` via `os.killpg` in `< 1 s`, `status: "killed"`, `exit_code: null`, zero zombies, finalizes `.log`, retains `output/`).
+- **Purpose:** Cancel a `queued` job (`status: "killed"`, never spawned) or kill a `running` job (`SIGTERM` → `SIGKILL` via `os.killpg` in `< 1 s`, `status: "killed"`, `exit_code: null`, zero zombies, finalizes `.log`, retains `output/`).
 - **Response:** `204 No Content`.
 - **Errors:** `404`, `409 Conflict` (run already finished).
 
 #### `GET /api/runs/{job_id}/stream`
-- **Purpose:** Server-Sent Events (`StreamingResponse`, `text/event-stream`) tailing `<DATA_DIR>/logs/<job_id>.log` from byte 0 and emitting `exit` when the run finishes.
+- **Purpose:** Server-Sent Events (`StreamingResponse`, `text/event-stream`) keeping connections open while `queued`, tailing `<DATA_DIR>/logs/<job_id>.log` from byte 0 once running, and emitting `exit` when the run finishes or is cancelled.
 - **Events:**
   - `data: <line>` (default `message` event for each log line)
   - `event: exit` + `data: {"status": "completed", "exit_code": 0, "finished_at": "..."}`
@@ -143,6 +143,6 @@ All timestamps are UTC ISO-8601. No authentication is required (internal prototy
 ### Business Logic
 - **Catalog, Seeding & Boot Cleanup:** Prune `<DATA_DIR>/logs/*` and `<DATA_DIR>/runs/*` on startup. If `<DATA_DIR>/capabilities/` is empty, seed 1–2 stdlib-only example capabilities (`build_status: "ready"`, no `venv` required). Scan `<DATA_DIR>/capabilities/*/manifest.json` into an in-memory `dict` keyed by `id.lower()` (`build_status` is `"ready"` unless `requirements.txt` has non-comment entries and `<DATA_DIR>/venvs/<id.lower()>` is missing, in which case `"build_failed"`).
 - **Async `venv`:** Post-upload, wipe any existing `<DATA_DIR>/venvs/<id.lower()>`. If `requirements.txt` has no non-comment dependencies, set `build_status: "ready"` immediately (runs use `sys.executable`). Otherwise, create a fresh Python `venv` and run `pip install -r requirements.txt` asynchronously bounded by `BUILD_TIMEOUT_SECONDS` (`300 s`), tracking `build_status` (`building` → `ready` | `build_failed`) and `build_error` (`pip` `stderr`) in memory. Missing required `venv`s at runtime return `409` (re-upload to rebuild).
-- **Update Safety:** Re-uploads reject with `409 Conflict` if `running` jobs exist or `build_status == "building"` (matching `DELETE`).
-- **Concurrency & Sandboxing:** Enforces `MAX_CONCURRENT_EXECUTIONS` (`5`), returning `429` immediately when full. Pre-creates `<job_dir>/input/` and `<job_dir>/output/` and spawns via `asyncio.create_subprocess_exec` (`cwd=<job_dir>`, `stdin=DEVNULL`, no shell interpolation, no OS namespaces/`bubblewrap`) with a sanitized environment (`PATH` prepended with `<venv>/bin` when a `venv` is used, `HOME`/`TMPDIR`, `PYTHONUNBUFFERED=1`, `CAPABILITY_PARAMS_FILE=<job_dir>/params.json`, no host `.env` secrets leaked) and `start_new_session=True`.
-- **Timeouts & Persistence:** Every run is bounded by `EXECUTION_TIMEOUT_SECONDS` (`1800 s`) via `asyncio.wait_for`. Timeout or `DELETE /api/runs/{job_id}` kills the process group (`os.killpg`, `SIGTERM` → `SIGKILL` in `< 1 s`, `exit_code: null`, zero zombies), appends exit metadata to `<DATA_DIR>/logs/<job_id>.log`, and retains `output/` artifacts. Finished runs in memory are bounded by `collections.deque(maxlen=MAX_FINISHED_RUNS)` (`500`); remaining artifacts are pruned on restart.
+- **Update Safety:** Re-uploads reject with `409 Conflict` if `running` or `queued` jobs exist or `build_status == "building"` (matching `DELETE`).
+- **Concurrency, Queueing & Sandboxing:** Enforces `MAX_CONCURRENT_EXECUTIONS` (`5`) and a bounded FIFO queue `MAX_QUEUED_RUNS` (`50`; `0` disables queueing), returning `429` only when both are full. Pre-creates `<job_dir>/input/` and `<job_dir>/output/` and spawns via `asyncio.create_subprocess_exec` (`cwd=<job_dir>`, `stdin=DEVNULL`, no shell interpolation, no OS namespaces/`bubblewrap`) with a sanitized environment (`PATH` prepended with `<venv>/bin` when a `venv` is used, `HOME`/`TMPDIR`, `PYTHONUNBUFFERED=1`, `CAPABILITY_PARAMS_FILE=<job_dir>/params.json`, no host `.env` secrets leaked) and `start_new_session=True`.
+- **Timeouts & Persistence:** Every running execution is bounded by `EXECUTION_TIMEOUT_SECONDS` (`1800 s`, measured from `started_at`) via `asyncio.wait_for`. Timeout or `DELETE /api/runs/{job_id}` kills the process group (`os.killpg`, `SIGTERM` → `SIGKILL` in `< 1 s`, `exit_code: null`, zero zombies), appends exit metadata to `<DATA_DIR>/logs/<job_id>.log`, and retains `output/` artifacts. Finished runs in memory are bounded by `collections.deque(maxlen=MAX_FINISHED_RUNS)` (`500`); remaining artifacts are pruned on restart.

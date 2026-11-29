@@ -26,7 +26,7 @@ CapabilityId = Annotated[
 ]
 
 BuildStatus = Literal["building", "ready", "build_failed"]
-RunStatus = Literal["running", "completed", "failed", "killed", "timed_out"]
+RunStatus = Literal["queued", "running", "completed", "failed", "killed", "timed_out"]
 
 
 class HealthResponse(BaseModel):
@@ -42,7 +42,8 @@ class RunEntity(BaseModel):
     capability_id: CapabilityId
     status: RunStatus
     exit_code: int | None = None
-    started_at: datetime
+    queued_at: datetime | None = None
+    started_at: datetime | None = None
     finished_at: datetime | None = None
 
 
@@ -81,6 +82,8 @@ class RunListResponseDTO(BaseModel):
     items: list[RunEntity]
     active_count: int = Field(ge=0)
     max_concurrent: int = Field(ge=1)
+    queued_count: int = Field(ge=0)
+    max_queued: int = Field(ge=0)
 
 
 class ArtifactItemDTO(BaseModel):

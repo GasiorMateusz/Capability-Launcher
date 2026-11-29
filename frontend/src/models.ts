@@ -10,7 +10,7 @@ export type RunEntity = components["schemas"]["RunEntity"];
 
 export type RunStatus = RunEntity["status"];
 
-export type TerminalRunStatus = Exclude<RunStatus, "running">;
+export type TerminalRunStatus = Exclude<RunStatus, "queued" | "running">;
 
 export type RunListResponseDTO = components["schemas"]["RunListResponseDTO"];
 

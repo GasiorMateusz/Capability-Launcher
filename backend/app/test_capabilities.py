@@ -741,3 +741,101 @@ def test_integration_build_timeout_enforced(
     assert isinstance(settled["build_error"], str)
     assert "timed out" in settled["build_error"].lower()
     assert not (data_dir / "venvs" / "csv-cleaner").exists()
+
+
+async def test_conflict_guards_when_capability_has_queued_run(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    data_dir = tmp_path / "data"
+    monkeypatch.setenv("DATA_DIR", str(data_dir))
+    monkeypatch.setenv("MAX_CONCURRENT_EXECUTIONS", "1")
+    monkeypatch.setenv("MAX_QUEUED_RUNS", "2")
+
+    snap_bytes = (TEST_PACKAGES_DIR / "snapshot-probe.zip").read_bytes()
+    blocker_bytes = _make_zip_bytes(
+        {
+            "manifest.json": json.dumps(
+                {"id": "slot-holder", "title": "Slot Holder", "version": "1.0.0"}
+            ),
+            "main.py": "print('holding')\n",
+        }
+    )
+
+    class _SlowProc:
+        def __init__(self, pid: int) -> None:
+            self.pid = pid
+            self.returncode: int | None = None
+            self._event = asyncio.Event()
+
+        async def wait(self) -> int:
+            await self._event.wait()
+            return 0
+
+        def terminate(self) -> None:
+            self.returncode = -15
+            self._event.set()
+
+        def kill(self) -> None:
+            self.returncode = -9
+            self._event.set()
+
+    procs: list[_SlowProc] = []
+
+    async def _fake_exec(*_args: object, **_kwargs: object) -> _SlowProc:
+        proc = _SlowProc(pid=88000 + len(procs))
+        procs.append(proc)
+        return proc
+
+    monkeypatch.setattr("app.runs.asyncio.create_subprocess_exec", _fake_exec)
+
+    app = create_app()
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://testserver",
+        ) as client,
+    ):
+        assert (
+            await client.post(
+                "/api/capabilities",
+                files={"file": ("slot-holder.zip", blocker_bytes, "application/zip")},
+            )
+        ).status_code == 201
+        assert (
+            await client.post(
+                "/api/capabilities",
+                files={"file": ("snapshot-probe.zip", snap_bytes, "application/zip")},
+            )
+        ).status_code == 201
+
+        r_active = await client.post("/api/capabilities/slot-holder/runs", data={"params": "{}"})
+        assert r_active.status_code == 202
+        assert r_active.json()["status"] == "running"
+
+        r_queued = await client.post("/api/capabilities/snapshot-probe/runs", data={"params": "{}"})
+        assert r_queued.status_code == 202
+        assert r_queued.json()["status"] == "queued"
+
+        del_resp = await client.delete("/api/capabilities/snapshot-probe")
+        assert del_resp.status_code == 409
+
+        upd_resp = await client.post(
+            "/api/capabilities",
+            files={"file": ("snapshot-probe.zip", snap_bytes, "application/zip")},
+        )
+        assert upd_resp.status_code == 409
+
+        # Cancel queued run -> capability can now be updated and deleted
+        assert (await client.delete(f"/api/runs/{r_queued.json()['job_id']}")).status_code == 204
+        assert (
+            await client.post(
+                "/api/capabilities",
+                files={"file": ("snapshot-probe.zip", snap_bytes, "application/zip")},
+            )
+        ).status_code == 200
+        assert (await client.delete("/api/capabilities/snapshot-probe")).status_code == 204
+
+        for proc in procs:
+            proc.terminate()

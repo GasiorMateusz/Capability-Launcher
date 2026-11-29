@@ -1007,7 +1007,7 @@ async def delete_capability(capability_id: str) -> Response:
         if _has_active_runs(cap_id):
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
-                detail=f"Capability '{cap_id}' has active running jobs.",
+                detail=f"Capability '{cap_id}' has active or queued jobs.",
             )
         if record.dto.build_status == "building":
             raise HTTPException(
@@ -1062,7 +1062,7 @@ async def upload_capability(
             if _has_active_runs(cap_id):
                 raise HTTPException(
                     status_code=status.HTTP_409_CONFLICT,
-                    detail=f"Capability '{cap_id}' has active running jobs.",
+                    detail=f"Capability '{cap_id}' has active or queued jobs.",
                 )
             if existing is not None and existing.dto.build_status == "building":
                 raise HTTPException(

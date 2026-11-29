@@ -186,6 +186,11 @@ body {
   color: #166534;
 }
 
+.status-queued {
+  background-color: #ede9fe;
+  color: #5b21b6;
+}
+
 .status-building,
 .status-running {
   background-color: #dbeafe;
@@ -249,6 +254,12 @@ body {
 
 .runs-panel-summary::-webkit-details-marker {
   display: none;
+}
+
+.runs-capacity-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.75rem;
 }
 
 .runs-capacity {
