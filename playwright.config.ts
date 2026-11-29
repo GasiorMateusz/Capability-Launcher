@@ -52,6 +52,7 @@ export default defineConfig({
       BUILD_TIMEOUT_SECONDS: "120",
       EXECUTION_TIMEOUT_SECONDS: "60",
       MAX_UPLOAD_SIZE_MB: "50",
+      SEED_TEST_EXAMPLES: "false",
     },
   },
 });

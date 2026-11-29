@@ -18,6 +18,7 @@ services:
       BUILD_TIMEOUT_SECONDS: ${BUILD_TIMEOUT_SECONDS:-300}
       MAX_UPLOAD_SIZE_MB: ${MAX_UPLOAD_SIZE_MB:-50}
       MAX_FINISHED_RUNS: ${MAX_FINISHED_RUNS:-500}
+      SEED_TEST_EXAMPLES: ${SEED_TEST_EXAMPLES:-true}
     init: true
     restart: unless-stopped
     healthcheck:

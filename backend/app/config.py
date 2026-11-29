@@ -21,6 +21,7 @@ class Settings:
     cors_origins: list[str]
     host: str
     port: int
+    seed_test_examples: bool
 
 
 def _get_int(name: str, default: int) -> int:
@@ -28,6 +29,13 @@ def _get_int(name: str, default: int) -> int:
     if raw is None or not raw.strip():
         return default
     return int(raw.strip())
+
+
+def _get_bool(name: str, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
 
 
 def get_settings() -> Settings:
@@ -50,4 +58,5 @@ def get_settings() -> Settings:
         cors_origins=cors_origins,
         host=raw_host,
         port=_get_int("PORT", 8000),
+        seed_test_examples=_get_bool("SEED_TEST_EXAMPLES", True),
     )

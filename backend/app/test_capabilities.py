@@ -96,6 +96,53 @@ def test_startup_seeding_and_export(isolated_client: tuple[TestClient, Path]) ->
             assert "main.py" in zf.namelist()
 
 
+def test_startup_seeding_includes_test_packages_when_enabled(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    data_dir = tmp_path / "data"
+    monkeypatch.setenv("DATA_DIR", str(data_dir))
+    monkeypatch.setenv("SEED_TEST_EXAMPLES", "true")
+
+    built_caps: list[str] = []
+
+    async def fake_build_venv(
+        cap_id: str,
+        _venv_dir: Path,
+        _req_path: Path,
+        _timeout_seconds: int,
+    ) -> None:
+        built_caps.append(cap_id)
+        capabilities._update_build_state(cap_id, "ready", None)
+
+    monkeypatch.setattr(capabilities, "_build_venv", fake_build_venv)
+
+    with TestClient(create_app()) as client:
+        resp = client.get("/api/capabilities")
+        assert resp.status_code == 200
+        by_id = {item["id"]: item for item in resp.json()}
+
+    expected_stdlib = {
+        "hello-world",
+        "text-stats",
+        "interactive-greeter",
+        "stream-countdown",
+        "ring-buffer-stress",
+        "process-tree-probe",
+        "artifact-edge-cases",
+        "nested-assets-probe",
+        "snapshot-probe",
+    }
+    expected_venv = {"csv-cleaner", "dep-conflict-v1", "dep-conflict-v2"}
+    assert set(by_id) == expected_stdlib | expected_venv
+    assert by_id["snapshot-probe"]["version"] == "1.0.0"
+    assert by_id["nested-assets-probe"]["entrypoint"] == "src/run.py"
+    assert (data_dir / "capabilities" / "nested-assets-probe" / "assets" / "template.txt").is_file()
+    assert set(built_caps) == expected_venv
+    for cap_id in expected_stdlib | expected_venv:
+        assert by_id[cap_id]["build_status"] == "ready"
+
+
 def test_startup_catalog_scan_requirements_and_resets(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

@@ -28,9 +28,10 @@ node_modules
 frontend/node_modules
 frontend/dist
 
-# Test & QA artifacts (not needed in production container image)
+# Test & QA artifacts (keep test/packages for initial manual feed)
 e2e
-test
+test/*
+!test/packages
 playwright-report
 test-results
 playwright.config.ts

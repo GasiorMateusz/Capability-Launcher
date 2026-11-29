@@ -43,6 +43,8 @@ _WIN_PROCESS_SET_QUOTA = 0x0100
 _WIN_PROCESS_TERMINATE = 0x0001
 _WIN_JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
 _WIN_JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
+_TEST_PACKAGES_DIR = Path(__file__).resolve().parents[2] / "test" / "packages"
+_SKIP_SEED_TEST_ZIPS = frozenset({"snapshot-probe-nocase.zip", "snapshot-probe-v2.zip"})
 
 
 class _JobObjectBasicLimitInfo(ctypes.Structure):
@@ -337,7 +339,29 @@ def _seed_examples(capabilities_dir: Path) -> None:
             zf.writestr("main.py", script_source)
 
 
-def _scan_catalog_sync(data_dir: Path) -> dict[str, CapabilityRecord]:
+def _seed_test_packages(data_dir: Path) -> set[str]:
+    if not _TEST_PACKAGES_DIR.is_dir():
+        return set()
+
+    seeded_venv_caps: set[str] = set()
+    for zip_path in sorted(_TEST_PACKAGES_DIR.glob("*.zip")):
+        if zip_path.name in _SKIP_SEED_TEST_ZIPS:
+            continue
+        staged = _validate_and_stage_zip(zip_path.read_bytes())
+        try:
+            _, target_venv_dir, _ = _commit_staged_package(staged, data_dir)
+        finally:
+            shutil.rmtree(staged.staging_dir, ignore_errors=True)
+        if target_venv_dir is not None:
+            seeded_venv_caps.add(staged.manifest.id)
+    return seeded_venv_caps
+
+
+def _scan_catalog_sync(
+    data_dir: Path,
+    *,
+    seed_test_examples: bool = False,
+) -> dict[str, CapabilityRecord]:
     capabilities_dir = data_dir / "capabilities"
     venvs_dir = data_dir / "venvs"
     try:
@@ -346,9 +370,12 @@ def _scan_catalog_sync(data_dir: Path) -> dict[str, CapabilityRecord]:
     except OSError:
         return {}
 
+    seeded_venv_caps: set[str] = set()
     has_subdirs = any(entry.is_dir() for entry in capabilities_dir.iterdir())
     if not has_subdirs:
         _seed_examples(capabilities_dir)
+        if seed_test_examples:
+            seeded_venv_caps = _seed_test_packages(data_dir)
 
     records: dict[str, CapabilityRecord] = {}
     for cap_dir in sorted(capabilities_dir.iterdir()):
@@ -370,7 +397,9 @@ def _scan_catalog_sync(data_dir: Path) -> dict[str, CapabilityRecord]:
 
         if uses_venv:
             venv_dir = venvs_dir / cap_id
-            if not _get_venv_python(venv_dir).is_file():
+            if cap_id in seeded_venv_caps:
+                build_status = "building"
+            elif not _get_venv_python(venv_dir).is_file():
                 build_status = "build_failed"
                 build_error = (
                     "Required virtual environment is missing. Re-upload package to rebuild."
@@ -899,8 +928,18 @@ async def startup() -> None:
     _catalog.clear()
     _cap_locks.clear()
     settings = get_settings()
-    records = await asyncio.to_thread(_scan_catalog_sync, settings.data_dir)
+    records = await asyncio.to_thread(
+        _scan_catalog_sync,
+        settings.data_dir,
+        seed_test_examples=settings.seed_test_examples,
+    )
     _catalog.update(records)
+    for cap_id, record in records.items():
+        if record.dto.build_status == "building" and record.venv_dir is not None:
+            req_path = record.capability_dir / "requirements.txt"
+            _build_tasks[cap_id] = asyncio.create_task(
+                _build_venv(cap_id, record.venv_dir, req_path, settings.build_timeout_seconds)
+            )
 
 
 async def shutdown() -> None:

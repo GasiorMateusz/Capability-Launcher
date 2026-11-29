@@ -39,6 +39,7 @@ export default async function globalSetup(): Promise<void> {
   const env = {
     ...process.env,
     HOST_PORT: port,
+    SEED_TEST_EXAMPLES: "false",
   };
 
   try {

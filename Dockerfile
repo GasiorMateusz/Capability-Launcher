@@ -46,6 +46,7 @@ RUN groupadd --gid 10001 appuser \
 COPY --from=backend-builder --chown=appuser:appuser /opt/venv /opt/venv
 COPY --chown=appuser:appuser backend/pyproject.toml /app/backend/pyproject.toml
 COPY --chown=appuser:appuser backend/app /app/backend/app
+COPY --chown=appuser:appuser test/packages /app/test/packages
 COPY --from=frontend-builder --chown=appuser:appuser /build/frontend/dist /app/frontend/dist
 
 WORKDIR /app/backend

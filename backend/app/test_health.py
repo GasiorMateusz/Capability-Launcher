@@ -23,6 +23,7 @@ def test_get_settings_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
         "CORS_ORIGINS",
         "HOST",
         "PORT",
+        "SEED_TEST_EXAMPLES",
     ):
         monkeypatch.delenv(var, raising=False)
 
@@ -38,6 +39,7 @@ def test_get_settings_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
     assert settings.cors_origins == []
     assert settings.host == "0.0.0.0"  # noqa: S104
     assert settings.port == 8000
+    assert settings.seed_test_examples is True
 
 
 def test_get_settings_overrides(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -51,6 +53,7 @@ def test_get_settings_overrides(monkeypatch: pytest.MonkeyPatch, tmp_path: Path)
     monkeypatch.setenv("CORS_ORIGINS", "http://localhost:5173, http://127.0.0.1:5173 ")
     monkeypatch.setenv("HOST", "127.0.0.1")
     monkeypatch.setenv("PORT", "9000")
+    monkeypatch.setenv("SEED_TEST_EXAMPLES", "false")
 
     settings = get_settings()
 
@@ -64,6 +67,7 @@ def test_get_settings_overrides(monkeypatch: pytest.MonkeyPatch, tmp_path: Path)
     assert settings.cors_origins == ["http://localhost:5173", "http://127.0.0.1:5173"]
     assert settings.host == "127.0.0.1"
     assert settings.port == 9000
+    assert settings.seed_test_examples is False
 
 
 def test_health_endpoint_ok(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
