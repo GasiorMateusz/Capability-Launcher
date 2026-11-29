@@ -1,0 +1,43 @@
+# Git & editor metadata
+.git
+.gitignore
+.vscode
+.idea
+.ai
+.antigravity
+.gemini
+
+# Environment files
+.env
+.env.*
+!.env.example
+
+# Python caches & local virtualenvs
+**/__pycache__
+**/*.py[cod]
+**/*$py.class
+.venv
+backend/.venv
+backend/.mypy_cache
+backend/.pytest_cache
+backend/.ruff_cache
+backend/*.egg-info
+
+# Node & build artifacts
+node_modules
+frontend/node_modules
+frontend/dist
+
+# Test & QA artifacts (not needed in production container image)
+e2e
+test
+playwright-report
+test-results
+playwright.config.ts
+scripts
+package.json
+package-lock.json
+docs
+CODING_STANDARDS.md
+TECH_STACK.md
+README.md
