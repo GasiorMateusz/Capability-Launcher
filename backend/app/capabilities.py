@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import ctypes
 import json
 import os
 import shutil
@@ -11,6 +12,7 @@ import stat
 import subprocess  # nosec B404
 import sys
 import tempfile
+import time
 import uuid
 import zipfile
 import zlib
@@ -35,6 +37,48 @@ _MAX_ZIP_ENTRIES = 1000
 _UPLOAD_CHUNK_BYTES = 1024 * 1024
 _EXTRACT_CHUNK_BYTES = 64 * 1024
 _KILL_GRACE_SECONDS = 0.5
+_RMTREE_MAX_ATTEMPTS = 15
+_RMTREE_RETRY_DELAY_SECONDS = 0.08
+_WIN_PROCESS_SET_QUOTA = 0x0100
+_WIN_PROCESS_TERMINATE = 0x0001
+_WIN_JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
+_WIN_JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
+
+
+class _JobObjectBasicLimitInfo(ctypes.Structure):
+    _fields_ = (
+        ("PerProcessUserTimeLimit", ctypes.c_int64),
+        ("PerJobUserTimeLimit", ctypes.c_int64),
+        ("LimitFlags", ctypes.c_uint32),
+        ("MinimumWorkingSetSize", ctypes.c_size_t),
+        ("MaximumWorkingSetSize", ctypes.c_size_t),
+        ("ActiveProcessLimit", ctypes.c_uint32),
+        ("Affinity", ctypes.c_size_t),
+        ("PriorityClass", ctypes.c_uint32),
+        ("SchedulingClass", ctypes.c_uint32),
+    )
+
+
+class _IoCounters(ctypes.Structure):
+    _fields_ = (
+        ("ReadOperationCount", ctypes.c_uint64),
+        ("WriteOperationCount", ctypes.c_uint64),
+        ("OtherOperationCount", ctypes.c_uint64),
+        ("ReadTransferCount", ctypes.c_uint64),
+        ("WriteTransferCount", ctypes.c_uint64),
+        ("OtherTransferCount", ctypes.c_uint64),
+    )
+
+
+class _JobObjectExtendedLimitInfo(ctypes.Structure):
+    _fields_ = (
+        ("BasicLimitInformation", _JobObjectBasicLimitInfo),
+        ("IoInfo", _IoCounters),
+        ("ProcessMemoryLimit", ctypes.c_size_t),
+        ("JobMemoryLimit", ctypes.c_size_t),
+        ("PeakProcessMemoryUsed", ctypes.c_size_t),
+        ("PeakJobMemoryUsed", ctypes.c_size_t),
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -595,6 +639,103 @@ def _commit_staged_package(
     return target_cap_dir, (target_venv_dir if uses_venv else None), updated_at
 
 
+def _get_win_kernel32() -> Any | None:
+    if os.name != "nt":
+        return None
+    windll = getattr(ctypes, "windll", None)
+    if windll is None:
+        return None
+    kernel32 = windll.kernel32
+    kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p]
+    kernel32.CreateJobObjectW.restype = ctypes.c_void_p
+    kernel32.SetInformationJobObject.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+    ]
+    kernel32.SetInformationJobObject.restype = ctypes.c_int
+    kernel32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+    kernel32.OpenProcess.restype = ctypes.c_void_p
+    kernel32.AssignProcessToJobObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    kernel32.AssignProcessToJobObject.restype = ctypes.c_int
+    kernel32.TerminateJobObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    kernel32.TerminateJobObject.restype = ctypes.c_int
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    kernel32.CloseHandle.restype = ctypes.c_int
+    return kernel32
+
+
+def _create_and_assign_win_job(pid: int) -> int | None:
+    kernel32 = _get_win_kernel32()
+    if kernel32 is None:
+        return None
+    job_handle = kernel32.CreateJobObjectW(None, None)
+    if not job_handle:
+        return None
+    info = _JobObjectExtendedLimitInfo()
+    info.BasicLimitInformation.LimitFlags = _WIN_JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    ok = kernel32.SetInformationJobObject(
+        job_handle,
+        _WIN_JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+        ctypes.byref(info),
+        ctypes.sizeof(info),
+    )
+    if not ok:
+        kernel32.CloseHandle(job_handle)
+        return None
+    proc_handle = kernel32.OpenProcess(
+        _WIN_PROCESS_SET_QUOTA | _WIN_PROCESS_TERMINATE,
+        False,
+        pid,
+    )
+    if not proc_handle:
+        kernel32.CloseHandle(job_handle)
+        return None
+    try:
+        assigned = kernel32.AssignProcessToJobObject(job_handle, proc_handle)
+    finally:
+        kernel32.CloseHandle(proc_handle)
+    if not assigned:
+        kernel32.CloseHandle(job_handle)
+        return None
+    return int(job_handle)
+
+
+def _terminate_win_job(job_handle: int | None) -> bool:
+    if job_handle is None:
+        return False
+    kernel32 = _get_win_kernel32()
+    if kernel32 is None:
+        return False
+    return bool(kernel32.TerminateJobObject(job_handle, 1))
+
+
+def _close_win_job(job_handle: int | None) -> None:
+    if job_handle is None:
+        return
+    kernel32 = _get_win_kernel32()
+    if kernel32 is not None:
+        kernel32.CloseHandle(job_handle)
+
+
+def _rmtree_with_retry(path: Path) -> None:
+    if not path.exists():
+        return
+    for attempt in range(_RMTREE_MAX_ATTEMPTS):
+        try:
+            shutil.rmtree(path)
+            return
+        except FileNotFoundError:
+            return
+        except OSError:
+            if not path.exists():
+                return
+            if attempt + 1 < _RMTREE_MAX_ATTEMPTS:
+                time.sleep(_RMTREE_RETRY_DELAY_SECONDS)
+    shutil.rmtree(path, ignore_errors=True)
+
+
 def _spawn_kwargs() -> dict[str, Any]:
     if os.name == "nt":
         creation_flags: int = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
@@ -602,7 +743,10 @@ def _spawn_kwargs() -> dict[str, Any]:
     return {"start_new_session": True}
 
 
-async def _terminate_process(proc: asyncio.subprocess.Process) -> None:
+async def _terminate_process(
+    proc: asyncio.subprocess.Process,
+    win_job_handle: int | None = None,
+) -> None:
     if proc.returncode is not None:
         return
     killpg_fn: Callable[[int, int], None] | None = getattr(os, "killpg", None)
@@ -610,18 +754,32 @@ async def _terminate_process(proc: asyncio.subprocess.Process) -> None:
     sigkill_num: int = getattr(signal, "SIGKILL", signal.SIGTERM)
 
     if os.name == "nt" or killpg_fn is None or getpgid_fn is None:
+        if os.name == "nt" and _terminate_win_job(win_job_handle):
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=_KILL_GRACE_SECONDS)
+                return
+            except TimeoutError:
+                pass
+
         taskkill_exe = shutil.which("taskkill") if os.name == "nt" else None
         if taskkill_exe is not None:
-            await asyncio.to_thread(
-                subprocess.run,
-                [taskkill_exe, "/F", "/T", "/PID", str(proc.pid)],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                check=False,
-            )
-            with suppress(TimeoutError):
+            with suppress(OSError, TimeoutError):
+                killer = await asyncio.create_subprocess_exec(
+                    taskkill_exe,
+                    "/F",
+                    "/T",
+                    "/PID",
+                    str(proc.pid),
+                    stdin=asyncio.subprocess.DEVNULL,
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
+                await asyncio.wait_for(killer.wait(), timeout=5.0)
+            try:
                 await asyncio.wait_for(proc.wait(), timeout=_KILL_GRACE_SECONDS)
-            return
+                return
+            except TimeoutError:
+                pass
         with suppress(ProcessLookupError):
             proc.terminate()
         try:
@@ -677,14 +835,18 @@ async def _run_build_step(
         stderr=asyncio.subprocess.PIPE,
         **_spawn_kwargs(),
     )
+    win_job_handle = _create_and_assign_win_job(proc.pid) if os.name == "nt" else None
     try:
         stdout_bytes, stderr_bytes = await asyncio.wait_for(proc.communicate(), timeout=remaining)
     except TimeoutError as exc:
-        await _terminate_process(proc)
+        await _terminate_process(proc, win_job_handle)
         raise TimeoutError(f"Build timed out during {failure_label}.") from exc
     except BaseException:
-        await _terminate_process(proc)
+        await _terminate_process(proc, win_job_handle)
         raise
+    finally:
+        if win_job_handle is not None:
+            _close_win_job(win_job_handle)
 
     if proc.returncode != 0:
         stderr_text = stderr_bytes.decode("utf-8", errors="replace").strip()
@@ -714,10 +876,10 @@ async def _build_venv(cap_id: str, venv_dir: Path, req_path: Path, timeout_secon
         )
         _update_build_state(cap_id, "ready", None)
     except asyncio.CancelledError:
-        await asyncio.to_thread(shutil.rmtree, venv_dir, True)
+        await asyncio.to_thread(_rmtree_with_retry, venv_dir)
         raise
     except (TimeoutError, RuntimeError, OSError) as exc:
-        await asyncio.to_thread(shutil.rmtree, venv_dir, True)
+        await asyncio.to_thread(_rmtree_with_retry, venv_dir)
         _update_build_state(cap_id, "build_failed", str(exc))
     finally:
         if current_task is not None and _build_tasks.get(cap_id) is current_task:

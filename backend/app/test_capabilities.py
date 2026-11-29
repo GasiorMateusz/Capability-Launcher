@@ -6,6 +6,7 @@ import asyncio
 import io
 import json
 import os
+import shutil
 import subprocess  # nosec B404
 import time
 import zipfile
@@ -534,6 +535,36 @@ def test_streamed_decompressed_zipbomb_limit_enforced(
     assert resp.status_code == 400
     assert "decompressed" in resp.json()["detail"].lower()
     assert _snapshot_tree(data_dir / "capabilities") == before_caps
+
+
+def test_rmtree_with_retry_recovers_from_transient_permission_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    target = tmp_path / "transient-venv"
+    (target / "Scripts").mkdir(parents=True)
+    (target / "Scripts" / "python.exe").write_text("stub", encoding="utf-8")
+
+    orig_rmtree = shutil.rmtree
+    attempts = 0
+
+    def _flaky_rmtree(
+        path: Path,
+        ignore_errors: bool = False,
+    ) -> None:
+        nonlocal attempts
+        attempts += 1
+        if attempts < 3:
+            raise PermissionError(13, "locked by exiting child", str(path))
+        orig_rmtree(path, ignore_errors=ignore_errors)
+
+    monkeypatch.setattr(shutil, "rmtree", _flaky_rmtree)
+    monkeypatch.setattr(capabilities, "_RMTREE_RETRY_DELAY_SECONDS", 0.001)
+
+    capabilities._rmtree_with_retry(target)
+
+    assert attempts == 3
+    assert not target.exists()
 
 
 @pytest.mark.integration
