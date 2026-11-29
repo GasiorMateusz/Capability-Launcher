@@ -5,6 +5,7 @@
   "author": "qa-team",
   "version": "1.0.0",
   "entrypoint": "main.py",
+  "interactive": true,
   "tags": ["smoke-test", "interactive", "stdlib"],
   "parameters_schema": {
     "type": "object",

@@ -37,12 +37,20 @@ from starlette.datastructures import UploadFile as StarletteUploadFile
 
 from app.capabilities import CapabilityRecord, get_capability_record
 from app.config import get_settings
-from app.schemas import ArtifactItemDTO, RunEntity, RunExitEventDTO, RunListResponseDTO
+from app.schemas import (
+    ArtifactItemDTO,
+    RunEntity,
+    RunExitEventDTO,
+    RunListResponseDTO,
+    RunStdinRequest,
+)
 
 router = APIRouter(tags=["runs"])
 
 _KILL_WAIT_SECONDS = 0.35
 _SSE_POLL_INTERVAL_SECONDS = 0.05
+_PARTIAL_LINE_FLUSH_TICKS = 2
+_MAX_STDIN_BYTES = 65536
 _UPLOAD_CHUNK_SIZE = 1024 * 1024
 _TERMINAL_RUN_STATUSES: frozenset[str] = frozenset({"completed", "failed", "killed", "timed_out"})
 _WIN_PROCESS_SET_QUOTA = 0x0100
@@ -94,6 +102,9 @@ class _ManagedRun:
     log_path: Path
     done_event: asyncio.Event = field(default_factory=asyncio.Event)
     process: asyncio.subprocess.Process | None = None
+    stdin: asyncio.StreamWriter | None = None
+    stdin_closed: bool = False
+    stdin_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     win_job_handle: int | None = None
     monitor_task: asyncio.Task[None] | None = None
     kill_requested: bool = False
@@ -135,11 +146,20 @@ async def startup() -> None:
     _run_slot_lock = asyncio.Lock()
 
 
+def _close_stdin_nonblocking(managed: _ManagedRun) -> None:
+    if managed.stdin is None or managed.stdin_closed:
+        return
+    managed.stdin_closed = True
+    with contextlib.suppress(OSError, RuntimeError):
+        managed.stdin.close()
+
+
 async def shutdown() -> None:
     """Terminate any active subprocesses cleanly on application shutdown."""
     active_snapshot = list(_active_runs.values())
     for managed in active_snapshot:
         managed.kill_requested = True
+        _close_stdin_nonblocking(managed)
         if managed.process is not None and managed.process.returncode is None:
             await _terminate_process_group(managed.process, managed.win_job_handle)
 
@@ -564,15 +584,18 @@ async def _monitor_run(managed: _ManagedRun, timeout_seconds: int) -> None:
                     final_status = "killed"
                     exit_code = None
                 else:
+                    _close_stdin_nonblocking(managed)
                     await _terminate_process_group(proc, managed.win_job_handle)
                     final_status = "timed_out"
                     exit_code = None
     except asyncio.CancelledError:
+        _close_stdin_nonblocking(managed)
         if proc is not None and proc.returncode is None:
             await _terminate_process_group(proc, managed.win_job_handle)
         final_status = "killed"
         exit_code = None
     finally:
+        _close_stdin_nonblocking(managed)
         if managed.win_job_handle is not None:
             _close_win_job(managed.win_job_handle)
             managed.win_job_handle = None
@@ -833,6 +856,9 @@ async def start_run(capability_id: str, request: Request) -> RunEntity:
             params_path.write_text(json.dumps(validated_params, indent=2), encoding="utf-8")
 
             env = _build_sanitized_env(job_dir, params_path, venv_bin)
+            stdin_mode = (
+                asyncio.subprocess.PIPE if record.dto.interactive else asyncio.subprocess.DEVNULL
+            )
             log_handle = log_path.open("ab")
             try:
                 if os.name == "nt":
@@ -842,7 +868,7 @@ async def start_run(capability_id: str, request: Request) -> RunEntity:
                         str(record.entrypoint_path),
                         cwd=str(job_dir),
                         env=env,
-                        stdin=asyncio.subprocess.DEVNULL,
+                        stdin=stdin_mode,
                         stdout=log_handle,
                         stderr=asyncio.subprocess.STDOUT,
                         creationflags=creationflags,
@@ -854,7 +880,7 @@ async def start_run(capability_id: str, request: Request) -> RunEntity:
                         str(record.entrypoint_path),
                         cwd=str(job_dir),
                         env=env,
-                        stdin=asyncio.subprocess.DEVNULL,
+                        stdin=stdin_mode,
                         stdout=log_handle,
                         stderr=asyncio.subprocess.STDOUT,
                         start_new_session=True,
@@ -872,6 +898,7 @@ async def start_run(capability_id: str, request: Request) -> RunEntity:
                 job_id=job_id,
                 capability_id=record.dto.id,
                 status="running",
+                interactive=record.dto.interactive,
                 exit_code=None,
                 started_at=datetime.now(UTC),
                 finished_at=None,
@@ -881,6 +908,7 @@ async def start_run(capability_id: str, request: Request) -> RunEntity:
                 job_dir=job_dir,
                 log_path=log_path,
                 process=proc,
+                stdin=proc.stdin if record.dto.interactive else None,
                 win_job_handle=win_job_handle,
             )
             _active_runs[job_id] = managed
@@ -942,6 +970,7 @@ async def kill_run(job_id: str) -> Response:
         )
 
     managed.kill_requested = True
+    _close_stdin_nonblocking(managed)
     if managed.process is not None:
         await _terminate_process_group(managed.process, managed.win_job_handle)
 
@@ -950,9 +979,72 @@ async def kill_run(job_id: str) -> Response:
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
+def _check_stdin_ready(managed: _ManagedRun, job_id: str) -> asyncio.StreamWriter:
+    if (
+        managed.done_event.is_set()
+        or managed.entity.status != "running"
+        or managed.kill_requested
+        or (managed.process is not None and managed.process.returncode is not None)
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Run '{job_id}' has already finished.",
+        )
+    if not managed.entity.interactive:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Run '{job_id}' does not have interactive stdin enabled.",
+        )
+    if managed.stdin_closed or managed.stdin is None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Stdin for run '{job_id}' is already closed.",
+        )
+    return managed.stdin
+
+
+@router.post("/api/runs/{job_id}/stdin", status_code=status.HTTP_204_NO_CONTENT)
+async def send_run_stdin(job_id: str, payload: RunStdinRequest) -> Response:
+    """Write line-terminated UTF-8 input or EOF to an active interactive run's stdin."""
+    managed = _get_run(job_id)
+    if managed is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Run '{job_id}' not found.",
+        )
+
+    raw = payload.input.replace("\r\n", "\n")
+    wire_text = "" if payload.eof and not raw else (raw if raw.endswith("\n") else f"{raw}\n")
+    encoded = wire_text.encode("utf-8")
+    if len(encoded) > _MAX_STDIN_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=f"Stdin payload exceeds maximum size ({_MAX_STDIN_BYTES} bytes).",
+        )
+
+    async with managed.stdin_lock:
+        stdin_writer = _check_stdin_ready(managed, job_id)
+        try:
+            if encoded:
+                stdin_writer.write(encoded)
+                await stdin_writer.drain()
+        except (BrokenPipeError, ConnectionResetError, OSError, RuntimeError, ValueError) as exc:
+            _close_stdin_nonblocking(managed)
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Run '{job_id}' stdin pipe is closed.",
+            ) from exc
+
+        if payload.eof:
+            _close_stdin_nonblocking(managed)
+
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
 async def _stream_log_events(managed: _ManagedRun) -> AsyncIterator[str]:
     offset = 0
     buffer = b""
+    idle_ticks = 0
 
     while True:
         chunk = b""
@@ -963,9 +1055,17 @@ async def _stream_log_events(managed: _ManagedRun) -> AsyncIterator[str]:
         if chunk:
             offset += len(chunk)
             buffer += chunk
+            idle_ticks = 0
             while b"\n" in buffer:
                 raw_line, buffer = buffer.split(b"\n", 1)
                 text_line = raw_line.rstrip(b"\r").decode("utf-8", errors="replace")
+                yield f"data: {text_line}\n\n"
+        elif buffer:
+            idle_ticks += 1
+            if idle_ticks >= _PARTIAL_LINE_FLUSH_TICKS:
+                text_line = buffer.rstrip(b"\r").decode("utf-8", errors="replace")
+                buffer = b""
+                idle_ticks = 0
                 yield f"data: {text_line}\n\n"
 
         if managed.done_event.is_set():

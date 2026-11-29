@@ -5,6 +5,7 @@
   "author": "qa-team",
   "version": "1.0.0",
   "entrypoint": "main.py",
+  "interactive": true,
   "tags": ["artifacts", "schema", "stdin"],
   "parameters_schema": {
     "type": "object",

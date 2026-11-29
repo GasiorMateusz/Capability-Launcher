@@ -153,6 +153,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/runs/{job_id}/stdin": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Send Run Stdin
+         * @description Write line-terminated UTF-8 input or EOF to an active interactive run's stdin.
+         */
+        post: operations["send_run_stdin_api_runs__job_id__stdin_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/runs/{job_id}/stream": {
         parameters: {
             query?: never;
@@ -270,6 +290,11 @@ export interface components {
             author: string;
             /** Entrypoint */
             entrypoint: string;
+            /**
+             * Interactive
+             * @default false
+             */
+            interactive: boolean;
             /** Tags */
             tags: string[];
             /** Version */
@@ -324,6 +349,11 @@ export interface components {
              * @enum {string}
              */
             status: "running" | "completed" | "failed" | "killed" | "timed_out";
+            /**
+             * Interactive
+             * @default false
+             */
+            interactive: boolean;
             /** Exit Code */
             exit_code?: number | null;
             /**
@@ -345,6 +375,22 @@ export interface components {
             active_count: number;
             /** Max Concurrent */
             max_concurrent: number;
+        };
+        /**
+         * RunStdinRequest
+         * @description Request payload for `POST /api/runs/{job_id}/stdin`.
+         */
+        RunStdinRequest: {
+            /**
+             * Input
+             * @default
+             */
+            input: string;
+            /**
+             * Eof
+             * @default false
+             */
+            eof: boolean;
         };
         /** ValidationError */
         ValidationError: {
@@ -633,6 +679,39 @@ export interface operations {
             cookie?: never;
         };
         requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    send_run_stdin_api_runs__job_id__stdin_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                job_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RunStdinRequest"];
+            };
+        };
         responses: {
             /** @description Successful Response */
             204: {

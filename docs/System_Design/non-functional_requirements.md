@@ -3,7 +3,7 @@
 ## 1. Isolation & Fault Tolerance
 - **API Availability**: Script crashes, unhandled exceptions, `sys.exit()`, or segfaults must never degrade the FastAPI host process.
 - **Dependency Isolation**: Capabilities with `requirements.txt` run in dedicated `venv`s; stdlib-only capabilities run directly with `sys.executable`.
-- **Process & Workspace Isolation**: Subprocesses run via `asyncio.create_subprocess_exec` (no shell interpolation, `stdin=DEVNULL`, `start_new_session=True`, `cwd` scoped to `<job_dir>`). Killing or timing out a run terminates its process group (`os.killpg`, `SIGTERM` → `SIGKILL`) in **< 1 second** with zero zombies.
+- **Process & Workspace Isolation**: Subprocesses run via `asyncio.create_subprocess_exec` (no shell interpolation, `stdin=DEVNULL` by default or `stdin=PIPE` when opt-in `interactive=True`, `start_new_session=True`, `cwd` scoped to `<job_dir>`). Killing or timing out a run terminates its process group (`os.killpg`, `SIGTERM` → `SIGKILL`) and closes `stdin` non-blockingly in **< 1 second** with zero zombies.
 
 ## 2. Minimal UI & Native Footprint
 - **Dependency-Light Frontend**: Plain CSS, native `fetch`/`FormData`/`EventSource`, HTML5 validation, hash routing, `<dialog>`/`<details>`, and `window.confirm`—no router, UI kit, or state libraries.

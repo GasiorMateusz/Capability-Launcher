@@ -600,6 +600,19 @@ body {
   max-height: 520px;
 }
 
+.stdin-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  margin-top: 0.75rem;
+}
+
+.stdin-input {
+  flex: 1 1 240px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
 .section-heading-row {
   display: flex;
   flex-wrap: wrap;

@@ -14,6 +14,8 @@ export type TerminalRunStatus = Exclude<RunStatus, "running">;
 
 export type RunListResponseDTO = components["schemas"]["RunListResponseDTO"];
 
+export type RunStdinRequest = components["schemas"]["RunStdinRequest"];
+
 export type ArtifactItemDTO = components["schemas"]["ArtifactItemDTO"];
 
 export interface RunExitEventDTO {

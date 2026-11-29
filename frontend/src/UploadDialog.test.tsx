@@ -10,6 +10,7 @@ const SAMPLE_CAPABILITY: CapabilityDTO = {
   description: "Cleans CSV files",
   author: "data-eng",
   entrypoint: "main.py",
+  interactive: false,
   tags: ["etl"],
   version: "1.0.0",
   build_status: "ready",

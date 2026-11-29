@@ -74,6 +74,7 @@ describe("RunMonitorPage", () => {
       job_id: "run_123",
       capability_id: "csv-cleaner",
       status: "running",
+      interactive: false,
       exit_code: null,
       started_at: "2026-11-28T12:00:00Z",
       finished_at: null,
@@ -151,6 +152,85 @@ describe("RunMonitorPage", () => {
       "href",
       "/api/runs/run_123/log?download=true",
     );
+    expect(screen.queryByLabelText("Standard input")).not.toBeInTheDocument();
+  });
+
+  it("renders interactive stdin bar, sends input and EOF, and disables on exit", async () => {
+    const user = userEvent.setup();
+
+    const interactiveRun: RunEntity = {
+      job_id: "run_stdin_1",
+      capability_id: "interactive-greeter",
+      status: "running",
+      interactive: true,
+      exit_code: null,
+      started_at: "2026-11-28T12:00:00Z",
+      finished_at: null,
+    };
+
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url === "/api/runs/run_stdin_1") {
+        return Promise.resolve(jsonResponse(interactiveRun));
+      }
+      if (url === "/api/runs/run_stdin_1/artifacts") {
+        return Promise.resolve(jsonResponse([]));
+      }
+      if (url === "/api/runs/run_stdin_1/stdin" && init?.method === "POST") {
+        return Promise.resolve(new Response(null, { status: 204 }));
+      }
+      return Promise.resolve(jsonResponse({ detail: "Not found" }, 404));
+    });
+
+    render(<RunMonitorPage capabilityId="interactive-greeter" jobId="run_stdin_1" />);
+
+    const stdinInput = await screen.findByLabelText("Standard input");
+    const sendButton = screen.getByRole("button", { name: "Send" });
+    const eofButton = screen.getByRole("button", { name: "Send EOF" });
+    expect(stdinInput).toBeEnabled();
+    expect(sendButton).toBeEnabled();
+    expect(eofButton).toBeEnabled();
+
+    const source = MockEventSource.instances[0];
+    act(() => {
+      source?.emitMessage("Enter confirmation note (stdin): ");
+    });
+    expect(screen.getByLabelText("Execution log output")).toHaveTextContent(
+      "Enter confirmation note (stdin):",
+    );
+
+    await user.type(stdinInput, "hello pipe");
+    await user.click(sendButton);
+
+    await waitFor(() => {
+      expect(fetchSpy).toHaveBeenCalledWith("/api/runs/run_stdin_1/stdin", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ input: "hello pipe", eof: false }),
+      });
+    });
+    expect(stdinInput).toHaveValue("");
+
+    await user.click(eofButton);
+    await waitFor(() => {
+      expect(fetchSpy).toHaveBeenCalledWith("/api/runs/run_stdin_1/stdin", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ input: "", eof: true }),
+      });
+    });
+    expect(stdinInput).toBeDisabled();
+    expect(sendButton).toBeDisabled();
+    expect(eofButton).toBeDisabled();
+
+    act(() => {
+      source?.emitExit({
+        status: "completed",
+        exit_code: 0,
+        finished_at: "2026-11-28T12:00:05Z",
+      });
+    });
+    expect(stdinInput).toBeDisabled();
   });
 
   it("confirms and kills a running job via DELETE /api/runs/{job_id}", async () => {
@@ -161,6 +241,7 @@ describe("RunMonitorPage", () => {
       job_id: "run_kill_1",
       capability_id: "stream-countdown",
       status: "running",
+      interactive: false,
       exit_code: null,
       started_at: "2026-11-28T12:00:00Z",
       finished_at: null,

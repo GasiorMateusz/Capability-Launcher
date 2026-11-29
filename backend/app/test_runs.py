@@ -32,6 +32,7 @@ def _make_record(
     cap_id: str = "demo-cap",
     *,
     entrypoint: str = "main.py",
+    interactive: bool = False,
     build_status: BuildStatus = "ready",
     parameters_schema: dict[str, Any] | None = None,
     uses_venv: bool = False,
@@ -43,6 +44,7 @@ def _make_record(
         description="Test capability",
         author="qa",
         entrypoint=entrypoint,
+        interactive=interactive,
         tags=["test"],
         version="1.0.0",
         build_status=build_status,
@@ -69,6 +71,7 @@ def _extract_fixture(zip_name: str, dest_dir: Path) -> CapabilityRecord:
         dest_dir,
         cap_id=str(manifest["id"]).lower(),
         entrypoint=str(manifest.get("entrypoint", "main.py")),
+        interactive=bool(manifest.get("interactive", False)),
         parameters_schema=manifest.get("parameters_schema", {}),
     )
 
@@ -77,6 +80,7 @@ class _FakeProcess:
     def __init__(self, *, pid: int = 99999, returncode: int | None = 0, delay: float = 0.0) -> None:
         self.pid = pid
         self.returncode: int | None = None if delay > 0 else returncode
+        self.stdin: asyncio.StreamWriter | None = None
         self._final_rc = returncode
         self._delay = delay
         self._release = asyncio.Event()
@@ -435,10 +439,60 @@ async def test_max_finished_runs_eviction_and_missing_routes(
         # Missing run 404s across endpoints
         assert (await client.get("/api/runs/does-not-exist")).status_code == 404
         assert (await client.delete("/api/runs/does-not-exist")).status_code == 404
+        assert (
+            await client.post("/api/runs/does-not-exist/stdin", json={"input": "hi"})
+        ).status_code == 404
         assert (await client.get("/api/runs/does-not-exist/stream")).status_code == 404
         assert (await client.get("/api/runs/does-not-exist/log")).status_code == 404
         assert (await client.get("/api/runs/does-not-exist/artifacts")).status_code == 404
         assert (await client.get("/api/runs/does-not-exist/artifacts/a.txt")).status_code == 404
+
+
+def test_stdin_guards_non_interactive_and_oversized_payload(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    data_dir = tmp_path / "data"
+    cap_dir = tmp_path / "cap"
+    cap_dir.mkdir(parents=True, exist_ok=True)
+    (cap_dir / "main.py").write_text("print('ok')\n", encoding="utf-8")
+    monkeypatch.setenv("DATA_DIR", str(data_dir))
+
+    non_interactive = _make_record(cap_dir, "plain-cap", interactive=False)
+    interactive_cap = _make_record(cap_dir, "prompt-cap", interactive=True)
+    records = {"plain-cap": non_interactive, "prompt-cap": interactive_cap}
+    monkeypatch.setattr("app.runs.get_capability_record", lambda cid: records.get(cid.lower()))
+
+    fake_procs: list[_FakeProcess] = []
+
+    async def _fake_exec(*_args: object, **_kwargs: object) -> _FakeProcess:
+        proc = _FakeProcess(pid=62000 + len(fake_procs), delay=5.0)
+        fake_procs.append(proc)
+        return proc
+
+    monkeypatch.setattr("app.runs.asyncio.create_subprocess_exec", _fake_exec)
+
+    with TestClient(create_app()) as client:
+        plain_run = client.post("/api/capabilities/plain-cap/runs", data={"params": "{}"})
+        assert plain_run.status_code == 202
+        plain_id = plain_run.json()["job_id"]
+        assert plain_run.json()["interactive"] is False
+
+        r_non_interactive = client.post(f"/api/runs/{plain_id}/stdin", json={"input": "hello"})
+        assert r_non_interactive.status_code == 409
+
+        prompt_run = client.post("/api/capabilities/prompt-cap/runs", data={"params": "{}"})
+        assert prompt_run.status_code == 202
+        prompt_id = prompt_run.json()["job_id"]
+        assert prompt_run.json()["interactive"] is True
+
+        r_too_big = client.post(
+            f"/api/runs/{prompt_id}/stdin",
+            json={"input": "x" * 65537},
+        )
+        assert r_too_big.status_code == 422
+
+        for proc in fake_procs:
+            proc.terminate()
 
 
 @pytest.mark.integration
@@ -447,7 +501,14 @@ async def test_integration_interactive_greeter_defaults_and_stdin_devnull(
 ) -> None:
     data_dir = tmp_path / "data"
     monkeypatch.setenv("DATA_DIR", str(data_dir))
-    record = _extract_fixture("interactive-greeter.zip", data_dir / "capabilities" / "greeter")
+    extracted = _extract_fixture("interactive-greeter.zip", data_dir / "capabilities" / "greeter")
+    record = CapabilityRecord(
+        dto=extracted.dto.model_copy(update={"interactive": False}),
+        capability_dir=extracted.capability_dir,
+        entrypoint_path=extracted.entrypoint_path,
+        uses_venv=extracted.uses_venv,
+        venv_dir=extracted.venv_dir,
+    )
     monkeypatch.setattr("app.runs.get_capability_record", lambda _cid: record)
 
     app = create_app()
@@ -458,6 +519,7 @@ async def test_integration_interactive_greeter_defaults_and_stdin_devnull(
         )
         assert resp.status_code == 202
         job_id = resp.json()["job_id"]
+        assert resp.json()["interactive"] is False
 
         final_run: dict[str, Any] = {}
         for _ in range(100):
@@ -482,6 +544,188 @@ async def test_integration_interactive_greeter_defaults_and_stdin_devnull(
         result_data = result_resp.json()
         assert result_data["params"]["name"] == "World"
         assert result_data["stdin_reply"] is None
+
+
+@pytest.mark.integration
+async def test_integration_interactive_greeter_stdin_and_prompt_flush(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    data_dir = tmp_path / "data"
+    monkeypatch.setenv("DATA_DIR", str(data_dir))
+    record = _extract_fixture("interactive-greeter.zip", data_dir / "capabilities" / "greeter")
+    assert record.dto.interactive is True
+    monkeypatch.setattr("app.runs.get_capability_record", lambda _cid: record)
+
+    app = create_app()
+    async with _async_client(app) as client:
+        resp = await client.post(
+            "/api/capabilities/interactive-greeter/runs",
+            data={"params": json.dumps({"name": "Alice", "interactive": True})},
+        )
+        assert resp.status_code == 202
+        job_id = resp.json()["job_id"]
+        assert resp.json()["interactive"] is True
+
+        managed = runs._active_runs[job_id]
+        data_lines: list[str] = []
+        exit_events: list[dict[str, Any]] = []
+        stdin_sent = False
+
+        async for raw_event in runs._stream_log_events(managed):
+            current_event = "message"
+            for line in raw_event.splitlines():
+                if line.startswith("event: "):
+                    current_event = line.removeprefix("event: ").strip()
+                elif line.startswith("data: "):
+                    payload = line.removeprefix("data: ")
+                    if current_event == "exit":
+                        exit_events.append(json.loads(payload))
+                    else:
+                        data_lines.append(payload)
+                        if not stdin_sent and "Enter confirmation note (stdin):" in payload:
+                            stdin_resp = await client.post(
+                                f"/api/runs/{job_id}/stdin",
+                                json={"input": "confirmed from test", "eof": False},
+                            )
+                            assert stdin_resp.status_code == 204
+                            stdin_sent = True
+
+        assert stdin_sent is True
+        joined = "\n".join(data_lines)
+        assert "[stdin-received] confirmed from test" in joined
+        assert len(exit_events) == 1
+        assert exit_events[0]["status"] == "completed"
+
+        result_resp = await client.get(f"/api/runs/{job_id}/artifacts/result.json")
+        assert result_resp.status_code == 200
+        assert result_resp.json()["stdin_reply"] == "confirmed from test"
+
+        after_finish = await client.post(f"/api/runs/{job_id}/stdin", json={"input": "late"})
+        assert after_finish.status_code == 409
+
+
+@pytest.mark.integration
+async def test_integration_interactive_greeter_explicit_eof_and_kill_blocked(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    data_dir = tmp_path / "data"
+    monkeypatch.setenv("DATA_DIR", str(data_dir))
+    record = _extract_fixture("interactive-greeter.zip", data_dir / "capabilities" / "greeter")
+    monkeypatch.setattr("app.runs.get_capability_record", lambda _cid: record)
+
+    app = create_app()
+    async with _async_client(app) as client:
+        resp = await client.post(
+            "/api/capabilities/interactive-greeter/runs",
+            data={"params": json.dumps({"interactive": True})},
+        )
+        assert resp.status_code == 202
+        job_id = resp.json()["job_id"]
+
+        # Wait for subprocess to write prompt and block on input()
+        log_file = data_dir / "logs" / f"{job_id}.log"
+        for _ in range(60):
+            if log_file.is_file() and "Enter confirmation note (stdin):" in log_file.read_text(
+                encoding="utf-8", errors="replace"
+            ):
+                break
+            await asyncio.sleep(0.05)
+
+        eof_resp = await client.post(
+            f"/api/runs/{job_id}/stdin",
+            json={"input": "", "eof": True},
+        )
+        assert eof_resp.status_code == 204
+
+        for _ in range(80):
+            run_data = (await client.get(f"/api/runs/{job_id}")).json()
+            if run_data["status"] != "running":
+                break
+            await asyncio.sleep(0.05)
+
+        assert run_data["status"] == "completed"
+        result_data = (await client.get(f"/api/runs/{job_id}/artifacts/result.json")).json()
+        assert result_data["stdin_reply"] is None
+        assert "[stdin-eof]" in (await client.get(f"/api/runs/{job_id}/log")).text
+
+        # Now start another interactive run blocked on input() and kill it in < 1s
+        resp2 = await client.post(
+            "/api/capabilities/interactive-greeter/runs",
+            data={"params": json.dumps({"interactive": True})},
+        )
+        assert resp2.status_code == 202
+        job_id2 = resp2.json()["job_id"]
+        log_file2 = data_dir / "logs" / f"{job_id2}.log"
+        for _ in range(60):
+            if log_file2.is_file() and "Enter confirmation note (stdin):" in log_file2.read_text(
+                encoding="utf-8", errors="replace"
+            ):
+                break
+            await asyncio.sleep(0.05)
+
+        loop = asyncio.get_running_loop()
+        started_kill = loop.time()
+        kill_resp = await client.delete(f"/api/runs/{job_id2}")
+        kill_elapsed = loop.time() - started_kill
+        assert kill_resp.status_code == 204
+        assert kill_elapsed < 1.0
+        assert (await client.get(f"/api/runs/{job_id2}")).json()["status"] == "killed"
+        killed_stdin = await client.post(f"/api/runs/{job_id2}/stdin", json={"input": "x"})
+        assert killed_stdin.status_code == 409
+
+
+@pytest.mark.integration
+async def test_integration_artifact_edge_cases_multi_stdin(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    data_dir = tmp_path / "data"
+    monkeypatch.setenv("DATA_DIR", str(data_dir))
+    record = _extract_fixture("artifact-edge-cases.zip", data_dir / "capabilities" / "artifacts")
+    assert record.dto.interactive is True
+    monkeypatch.setattr("app.runs.get_capability_record", lambda _cid: record)
+
+    app = create_app()
+    async with _async_client(app) as client:
+        resp = await client.post(
+            "/api/capabilities/artifact-edge-cases/runs",
+            data={"params": json.dumps({"malformed_result_json": False, "stdin_prompts": 2})},
+        )
+        assert resp.status_code == 202
+        job_id = resp.json()["job_id"]
+
+        managed = runs._active_runs[job_id]
+        prompts_answered = 0
+        exit_events: list[dict[str, Any]] = []
+        async for raw_event in runs._stream_log_events(managed):
+            current_event = "message"
+            for line in raw_event.splitlines():
+                if line.startswith("event: "):
+                    current_event = line.removeprefix("event: ").strip()
+                elif line.startswith("data: "):
+                    payload = line.removeprefix("data: ")
+                    if current_event == "exit":
+                        exit_events.append(json.loads(payload))
+                    elif prompts_answered == 0 and "Prompt 1/2:" in payload:
+                        r1 = await client.post(
+                            f"/api/runs/{job_id}/stdin",
+                            json={"input": "first-line", "eof": False},
+                        )
+                        assert r1.status_code == 204
+                        prompts_answered = 1
+                    elif prompts_answered == 1 and "Prompt 2/2:" in payload:
+                        r2 = await client.post(
+                            f"/api/runs/{job_id}/stdin",
+                            json={"input": "second-line", "eof": False},
+                        )
+                        assert r2.status_code == 204
+                        prompts_answered = 2
+
+        assert prompts_answered == 2
+        assert len(exit_events) == 1
+        assert exit_events[0]["status"] == "completed"
+
+        result_data = (await client.get(f"/api/runs/{job_id}/artifacts/result.json")).json()
+        assert result_data["stdin_responses"] == ["first-line", "second-line"]
 
 
 @pytest.mark.integration

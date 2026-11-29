@@ -219,4 +219,50 @@ test.describe("Scenario 3 & 4: Async venv Build, File Staging, SSE, Kill, 409 & 
     await page.getByRole("button", { name: "Delete" }).click();
     await expect(page).toHaveURL(/#\/$/);
   });
+
+  test("Scenario 5: interactive-greeter live prompt flush and stdin delivery via Run Monitor", async ({
+    page,
+  }) => {
+    await page.goto("/");
+    await uploadPackageViaUi(page, path.join(PACKAGES_DIR, "interactive-greeter.zip"));
+
+    await page.getByRole("link", { name: "Interactive Greeter & Param Echo" }).click();
+    await expect(page).toHaveURL(/#\/capabilities\/interactive-greeter$/);
+
+    await page.locator('input[name="name"]').fill("E2E User");
+    await page.locator('input[name="interactive"]').check();
+    await page.getByRole("button", { name: "Run Capability" }).click();
+    await expect(page).toHaveURL(/#\/capabilities\/interactive-greeter\/runs\/[a-zA-Z0-9_-]+$/);
+
+    const logPre = page.getByLabel("Execution log output");
+    await expect(logPre).toContainText("Enter confirmation note (stdin):", { timeout: 15_000 });
+    await expect(page.locator(".run-header-card .status-badge")).toHaveText("running");
+
+    const stdinInput = page.getByLabel("Standard input");
+    await expect(stdinInput).toBeEnabled();
+    await stdinInput.fill("e2e-stdin-note");
+    await page.getByRole("button", { name: "Send", exact: true }).click();
+
+    await expect(logPre).toContainText("[stdin-received] e2e-stdin-note", { timeout: 15_000 });
+    await expect(page.locator(".run-header-card .status-badge")).toHaveText("completed", {
+      timeout: 15_000,
+    });
+    await expect(stdinInput).toBeDisabled();
+
+    const resultLink = page.locator(".artifacts-list a", { hasText: "result.json" });
+    await expect(resultLink).toBeVisible();
+    const [resultDownload] = await Promise.all([
+      page.waitForEvent("download"),
+      resultLink.click(),
+    ]);
+    const resultJson = JSON.parse(await readDownloadText(resultDownload)) as {
+      stdin_reply: string | null;
+    };
+    expect(resultJson.stdin_reply).toBe("e2e-stdin-note");
+
+    await page.getByRole("link", { name: "Back to Capability" }).click();
+    page.once("dialog", (d) => d.accept());
+    await page.getByRole("button", { name: "Delete" }).click();
+    await expect(page).toHaveURL(/#\/$/);
+  });
 });

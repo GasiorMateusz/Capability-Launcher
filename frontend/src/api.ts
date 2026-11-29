@@ -68,6 +68,7 @@ export function isCapabilityDTO(value: unknown): value is CapabilityDTO {
     typeof value.description === "string" &&
     typeof value.author === "string" &&
     typeof value.entrypoint === "string" &&
+    (value.interactive === undefined || typeof value.interactive === "boolean") &&
     isStringArray(value.tags) &&
     typeof value.version === "string" &&
     isBuildStatus(value.build_status) &&
@@ -87,6 +88,7 @@ export function isRunEntity(value: unknown): value is RunEntity {
     typeof value.job_id === "string" &&
     typeof value.capability_id === "string" &&
     isRunStatus(value.status) &&
+    (value.interactive === undefined || typeof value.interactive === "boolean") &&
     (exitCode === undefined || exitCode === null || typeof exitCode === "number") &&
     typeof value.started_at === "string" &&
     (finishedAt === undefined || finishedAt === null || typeof finishedAt === "string")
@@ -284,6 +286,21 @@ export async function getRun(jobId: string, signal?: AbortSignal): Promise<RunEn
 export async function killRun(jobId: string): Promise<void> {
   const response = await fetch(`/api/runs/${encodeURIComponent(jobId)}`, {
     method: "DELETE",
+  });
+  if (!response.ok) {
+    throw await readErrorResponse(response);
+  }
+}
+
+export async function sendRunStdin(
+  jobId: string,
+  input: string,
+  eof = false,
+): Promise<void> {
+  const response = await fetch(`/api/runs/${encodeURIComponent(jobId)}/stdin`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ input, eof }),
   });
   if (!response.ok) {
     throw await readErrorResponse(response);

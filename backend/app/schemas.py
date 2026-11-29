@@ -41,6 +41,7 @@ class RunEntity(BaseModel):
     job_id: str = Field(min_length=1)
     capability_id: CapabilityId
     status: RunStatus
+    interactive: bool = False
     exit_code: int | None = None
     started_at: datetime
     finished_at: datetime | None = None
@@ -55,6 +56,7 @@ class CapabilityManifest(BaseModel):
     author: str = ""
     version: str = Field(min_length=1)
     entrypoint: str = "main.py"
+    interactive: bool = False
     tags: list[str] = Field(default_factory=list)
     parameters_schema: dict[str, Any] = Field(default_factory=dict)
 
@@ -67,6 +69,7 @@ class CapabilityDTO(BaseModel):
     description: str
     author: str
     entrypoint: str
+    interactive: bool = False
     tags: list[str]
     version: str
     build_status: BuildStatus
@@ -96,3 +99,10 @@ class RunExitEventDTO(BaseModel):
     status: Literal["completed", "failed", "killed", "timed_out"]
     exit_code: int | None = None
     finished_at: datetime
+
+
+class RunStdinRequest(BaseModel):
+    """Request payload for `POST /api/runs/{job_id}/stdin`."""
+
+    input: str = Field(default="", max_length=65536)
+    eof: bool = False

@@ -207,6 +207,7 @@ def _build_dto(
         description=manifest.description,
         author=manifest.author,
         entrypoint=entrypoint_rel,
+        interactive=manifest.interactive,
         tags=tags,
         version=manifest.version,
         build_status=build_status,

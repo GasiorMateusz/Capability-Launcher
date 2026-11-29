@@ -8,6 +8,7 @@ import {
   isRunExitEventDTO,
   killRun,
   listRunArtifacts,
+  sendRunStdin,
 } from "../api";
 import { StatusBadge } from "../components/StatusBadge";
 import type { ArtifactItemDTO, RunEntity } from "../models";
@@ -32,6 +33,11 @@ export function RunMonitorPage({ capabilityId, jobId }: RunMonitorPageProps) {
   const [streamEnded, setStreamEnded] = useState(false);
   const [streamWarning, setStreamWarning] = useState<string | null>(null);
   const [artifacts, setArtifacts] = useState<ArtifactItemDTO[]>([]);
+
+  const [stdinValue, setStdinValue] = useState("");
+  const [sendingStdin, setSendingStdin] = useState(false);
+  const [stdinClosed, setStdinClosed] = useState(false);
+  const [stdinError, setStdinError] = useState<string | null>(null);
 
   const logPreRef = useRef<HTMLPreElement | null>(null);
 
@@ -86,6 +92,10 @@ export function RunMonitorPage({ capabilityId, jobId }: RunMonitorPageProps) {
     setStreamEnded(false);
     setStreamWarning(null);
     setArtifacts([]);
+    setStdinValue("");
+    setSendingStdin(false);
+    setStdinClosed(false);
+    setStdinError(null);
 
     void (async () => {
       const ok = await fetchRunDetails(controller.signal);
@@ -144,6 +154,7 @@ export function RunMonitorPage({ capabilityId, jobId }: RunMonitorPageProps) {
       }
       setStreamEnded(true);
       setStreamWarning(null);
+      setStdinValue("");
       source.close();
       void refreshArtifacts();
     };
@@ -170,6 +181,30 @@ export function RunMonitorPage({ capabilityId, jobId }: RunMonitorPageProps) {
       pre.scrollTop = pre.scrollHeight;
     }
   }, [logLines]);
+
+  async function submitStdin(input: string, eof: boolean): Promise<void> {
+    if (run === null || !run.interactive || run.status !== "running" || stdinClosed || sendingStdin) {
+      return;
+    }
+    setSendingStdin(true);
+    setStdinError(null);
+    try {
+      await sendRunStdin(run.job_id, input, eof);
+      setStdinValue("");
+      if (eof) {
+        setStdinClosed(true);
+      }
+    } catch (err: unknown) {
+      setStdinError(
+        getErrorMessage(err, eof ? "Failed to send EOF to stdin." : "Failed to send input to stdin."),
+      );
+      if (err instanceof ApiError && err.status === 409) {
+        setStdinClosed(true);
+      }
+    } finally {
+      setSendingStdin(false);
+    }
+  }
 
   async function handleKill(): Promise<void> {
     if (run === null) {
@@ -214,6 +249,7 @@ export function RunMonitorPage({ capabilityId, jobId }: RunMonitorPageProps) {
 
   const exitCodeLabel =
     run.exit_code !== null && run.exit_code !== undefined ? String(run.exit_code) : "—";
+  const stdinDisabled = run.status !== "running" || stdinClosed || sendingStdin;
 
   return (
     <div className="run-monitor-page">
@@ -293,6 +329,60 @@ export function RunMonitorPage({ capabilityId, jobId }: RunMonitorPageProps) {
         <pre ref={logPreRef} className="log-viewer" aria-label="Execution log output">
           {logLines.length > 0 ? logLines.join("\n") : "Waiting for output..."}
         </pre>
+
+        {run.interactive && (
+          <form
+            className="stdin-bar"
+            onSubmit={(event) => {
+              event.preventDefault();
+              void submitStdin(stdinValue, false);
+            }}
+          >
+            <label htmlFor="run-stdin-input" className="sr-only">
+              Standard input
+            </label>
+            <input
+              id="run-stdin-input"
+              type="text"
+              className="text-input stdin-input"
+              value={stdinValue}
+              onChange={(e) => {
+                setStdinValue(e.target.value);
+              }}
+              placeholder={
+                run.status !== "running"
+                  ? "Run finished (stdin closed)"
+                  : stdinClosed
+                    ? "EOF sent (stdin closed)"
+                    : "Type input and press Enter to send to stdin..."
+              }
+              disabled={stdinDisabled}
+            />
+            <button
+              type="submit"
+              className="btn btn-primary"
+              disabled={stdinDisabled}
+            >
+              Send
+            </button>
+            <button
+              type="button"
+              className="btn btn-secondary"
+              disabled={stdinDisabled}
+              onClick={() => {
+                void submitStdin("", true);
+              }}
+            >
+              Send EOF
+            </button>
+          </form>
+        )}
+
+        {stdinError !== null && (
+          <div className="error-banner" role="alert">
+            {stdinError}
+          </div>
+        )}
       </section>
 
       <section className="artifacts-section">

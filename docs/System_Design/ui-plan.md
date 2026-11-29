@@ -28,7 +28,7 @@ Capability Launcher is a zero-auth React + TypeScript web UI served as static fi
 - **Purpose**: Stream live execution output, kill active jobs, and download `.log` and `output/` artifacts on a single view (no tabs).
 - **Content**:
   - **Run Header**: `job_id`, `status`, `exit_code`, UTC `started_at`/`finished_at`, `"Kill"` (`window.confirm` → `DELETE /api/runs/{job_id}`), `"Download .log"` (`GET /api/runs/{job_id}/log?download=true`), and `"Back to Capability"`.
-  - **Live Log (`<pre>`)**: Fed by native `EventSource` on `GET /api/runs/{job_id}/stream` (capped to last ~2,000 lines with auto-scroll).
+  - **Live Log (`<pre>`) & Interactive `stdin`**: Fed by native `EventSource` on `GET /api/runs/{job_id}/stream` (capped to last ~2,000 lines with auto-scroll and prompt flushing for partial lines). When `run.interactive` is `true`, renders an interactive input bar beneath `<pre>` (`<input>`, `"Send"`, and `"Send EOF"` posting to `POST /api/runs/{job_id}/stdin`), disabling and clearing input once EOF is sent or the run reaches a terminal status.
   - **Artifacts Section**: `output/` file list (`GET /api/runs/{job_id}/artifacts`, loaded on mount and refreshed on `exit` event) linking to `/api/runs/{job_id}/artifacts/<path>`.
 
 ### Shared Modal
