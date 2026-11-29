@@ -2,6 +2,8 @@ import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App";
+import type { CapabilityDTO } from "./models";
+import * as schemaModule from "./schema";
 
 function jsonResponse(payload: unknown, status = 200): Response {
   return new Response(JSON.stringify(payload), {
@@ -130,5 +132,71 @@ describe("App", () => {
     await user.click(screen.getByRole("button", { name: "Upload Capability" }));
     expect(screen.getByRole("heading", { name: "Upload Capability" })).toBeInTheDocument();
     expect(screen.getByLabelText("Capability Package (.zip)")).toBeInTheDocument();
+  });
+
+  it("isolates runtime render errors in capability views with ErrorBoundary and recovers on navigation", async () => {
+    const user = userEvent.setup();
+    window.location.hash = "#/capabilities/csv-cleaner";
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const timestampSpy = vi
+      .spyOn(schemaModule, "formatUtcTimestamp")
+      .mockImplementation(() => {
+        throw new Error("Unexpected capability render error");
+      });
+
+    const capability: CapabilityDTO = {
+      id: "csv-cleaner",
+      title: "CSV Cleaner",
+      description: "Cleans CSV files",
+      author: "data-eng",
+      entrypoint: "main.py",
+      interactive: false,
+      tags: ["etl"],
+      version: "1.0.0",
+      build_status: "ready",
+      build_error: null,
+      parameters_schema: { type: "object", properties: {} },
+      updated_at: "2026-11-28T10:00:00Z",
+    };
+
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url === "/api/health") {
+        return Promise.resolve(jsonResponse({ status: "ok" }));
+      }
+      if (url === "/api/capabilities/csv-cleaner") {
+        return Promise.resolve(jsonResponse(capability));
+      }
+      if (url === "/api/capabilities") {
+        return Promise.resolve(jsonResponse([capability]));
+      }
+      if (url === "/api/runs") {
+        return Promise.resolve(
+          jsonResponse({
+            items: [],
+            active_count: 0,
+            max_concurrent: 5,
+            queued_count: 0,
+            max_queued: 50,
+          }),
+        );
+      }
+      return Promise.resolve(jsonResponse({ detail: "Not found" }, 404));
+    });
+
+    render(<App />);
+
+    expect(
+      await screen.findByRole("heading", { name: "Unable to render capability view" }),
+    ).toBeInTheDocument();
+    expect(screen.getByText("Unexpected capability render error")).toBeInTheDocument();
+
+    // Top navigation remains mounted and functional
+    expect(screen.getByRole("link", { name: "Capability Launcher" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Upload Capability" })).toBeInTheDocument();
+
+    timestampSpy.mockRestore();
+    await user.click(screen.getByRole("link", { name: "Back to Catalog" }));
+    expect(await screen.findByRole("heading", { name: "Capability Launcher" })).toBeInTheDocument();
   });
 });

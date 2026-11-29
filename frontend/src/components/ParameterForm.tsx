@@ -31,6 +31,23 @@ function buildInitialState(fields: readonly ParsedParameterField[]): FormState {
       continue;
     }
 
+    if (field.type === "array") {
+      strings[field.name] = Array.isArray(field.defaultValue)
+        ? JSON.stringify(field.defaultValue, null, 2)
+        : "";
+      continue;
+    }
+
+    if (field.type === "object") {
+      strings[field.name] =
+        typeof field.defaultValue === "object" &&
+        field.defaultValue !== null &&
+        !Array.isArray(field.defaultValue)
+          ? JSON.stringify(field.defaultValue, null, 2)
+          : "";
+      continue;
+    }
+
     if (
       typeof field.defaultValue === "string" ||
       typeof field.defaultValue === "number" ||
@@ -64,14 +81,35 @@ export function ParameterForm({ schema, submitting, error, onSubmit }: Parameter
   const fields = useMemo(() => parseParameterSchema(schema), [schema]);
 
   const [formState, setFormState] = useState<FormState>(() => buildInitialState(fields));
+  const [validationError, setValidationError] = useState<string | null>(null);
+  const [invalidFields, setInvalidFields] = useState<ReadonlySet<string>>(() => new Set());
 
   useEffect(() => {
     setFormState(buildInitialState(fields));
+    setValidationError(null);
+    setInvalidFields(new Set());
   }, [fields]);
+
+  function setStringField(fieldName: string, nextValue: string): void {
+    setFormState((prev) => ({
+      ...prev,
+      strings: { ...prev.strings, [fieldName]: nextValue },
+    }));
+    if (invalidFields.has(fieldName)) {
+      setInvalidFields((prev) => {
+        const next = new Set(prev);
+        next.delete(fieldName);
+        return next;
+      });
+      setValidationError(null);
+    }
+  }
 
   async function handleFormSubmit(): Promise<void> {
     const params: Record<string, unknown> = {};
     const filesToUpload: Record<string, File> = {};
+    const errors: string[] = [];
+    const nextInvalid = new Set<string>();
 
     for (const field of fields) {
       if (field.format === "file") {
@@ -104,11 +142,59 @@ export function ParameterForm({ schema, submitting, error, onSubmit }: Parameter
         continue;
       }
 
+      if (field.type === "array" || field.type === "object") {
+        const trimmed = rawValue.trim();
+        if (trimmed === "") {
+          if (field.required) {
+            nextInvalid.add(field.name);
+            errors.push(`${field.title} is required.`);
+          }
+          continue;
+        }
+
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(trimmed);
+        } catch {
+          nextInvalid.add(field.name);
+          errors.push(
+            `${field.title} must be a valid JSON ${field.type === "array" ? "array" : "object"}.`,
+          );
+          continue;
+        }
+
+        if (field.type === "array" && !Array.isArray(parsed)) {
+          nextInvalid.add(field.name);
+          errors.push(`${field.title} must be a JSON array.`);
+          continue;
+        }
+
+        if (
+          field.type === "object" &&
+          (typeof parsed !== "object" || parsed === null || Array.isArray(parsed))
+        ) {
+          nextInvalid.add(field.name);
+          errors.push(`${field.title} must be a JSON object.`);
+          continue;
+        }
+
+        params[field.name] = parsed;
+        continue;
+      }
+
       if (rawValue !== "" || field.required || field.defaultValue === "") {
         params[field.name] = rawValue;
       }
     }
 
+    if (errors.length > 0) {
+      setInvalidFields(nextInvalid);
+      setValidationError(errors.join(" "));
+      return;
+    }
+
+    setInvalidFields(new Set());
+    setValidationError(null);
     await onSubmit(params, filesToUpload);
   }
 
@@ -256,6 +342,34 @@ export function ParameterForm({ schema, submitting, error, onSubmit }: Parameter
               );
             }
 
+            if (field.type === "array" || field.type === "object") {
+              const currentValue = formState.strings[field.name] ?? "";
+              return (
+                <div key={field.name} className="form-field">
+                  <label htmlFor={inputId}>
+                    {field.title}
+                    {field.required && <span className="required-mark"> *</span>}
+                  </label>
+                  <textarea
+                    id={inputId}
+                    name={field.name}
+                    rows={4}
+                    required={field.required}
+                    disabled={submitting}
+                    placeholder={field.type === "array" ? '["item1", "item2"]' : '{"key": "value"}'}
+                    aria-invalid={invalidFields.has(field.name) ? true : undefined}
+                    value={currentValue}
+                    onChange={(event) => {
+                      setStringField(field.name, event.target.value);
+                    }}
+                  />
+                  {field.description !== undefined && (
+                    <p className="field-help">{field.description}</p>
+                  )}
+                </div>
+              );
+            }
+
             const currentValue = formState.strings[field.name] ?? "";
             return (
               <div key={field.name} className="form-field">
@@ -274,11 +388,7 @@ export function ParameterForm({ schema, submitting, error, onSubmit }: Parameter
                   {...(field.pattern !== undefined ? { pattern: field.pattern } : {})}
                   value={currentValue}
                   onChange={(event) => {
-                    const nextValue = event.target.value;
-                    setFormState((prev) => ({
-                      ...prev,
-                      strings: { ...prev.strings, [field.name]: nextValue },
-                    }));
+                    setStringField(field.name, event.target.value);
                   }}
                 />
                 {field.description !== undefined && (
@@ -290,9 +400,9 @@ export function ParameterForm({ schema, submitting, error, onSubmit }: Parameter
         </div>
       )}
 
-      {error !== null && (
+      {(validationError ?? error) !== null && (
         <div className="error-banner" role="alert">
-          {error}
+          {validationError ?? error}
         </div>
       )}
 

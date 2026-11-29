@@ -6,6 +6,7 @@ import {
   getCapabilityExportUrl,
   startRun,
 } from "../api";
+import { ErrorBoundary } from "../components/ErrorBoundary";
 import { ParameterForm } from "../components/ParameterForm";
 import { StatusBadge } from "../components/StatusBadge";
 import { UploadDialog } from "../components/UploadDialog";
@@ -292,12 +293,17 @@ export function CapabilityDetailPage({
         )}
 
         {capability.build_status === "ready" && (
-          <ParameterForm
-            schema={capability.parameters_schema}
-            submitting={launching}
-            error={launchError}
-            onSubmit={handleRunSubmit}
-          />
+          <ErrorBoundary
+            resetKey={`${capability.id}:${capability.updated_at}`}
+            title="Unable to render parameter form"
+          >
+            <ParameterForm
+              schema={capability.parameters_schema}
+              submitting={launching}
+              error={launchError}
+              onSubmit={handleRunSubmit}
+            />
+          </ErrorBoundary>
         )}
       </section>
 

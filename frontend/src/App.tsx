@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { getHealth } from "./api";
+import { ErrorBoundary } from "./components/ErrorBoundary";
 import { UploadDialog } from "./components/UploadDialog";
 import { CapabilityDetailPage } from "./pages/CapabilityDetailPage";
 import { CatalogPage } from "./pages/CatalogPage";
@@ -126,18 +127,39 @@ export function App() {
       </header>
 
       <main className="main-content">
-        {route.kind === "catalog" && <CatalogPage refreshKey={refreshKey} />}
+        {route.kind === "catalog" && (
+          <ErrorBoundary
+            resetKey={`catalog:${String(refreshKey)}`}
+            title="Unable to render capability catalog"
+          >
+            <CatalogPage refreshKey={refreshKey} />
+          </ErrorBoundary>
+        )}
 
         {route.kind === "capability" && (
-          <CapabilityDetailPage
-            capabilityId={route.capabilityId}
-            refreshKey={refreshKey}
-            onNavigate={navigateTo}
-          />
+          <ErrorBoundary
+            resetKey={`capability:${route.capabilityId}:${String(refreshKey)}`}
+            title="Unable to render capability view"
+            backHref="#/"
+            backLabel="Back to Catalog"
+          >
+            <CapabilityDetailPage
+              capabilityId={route.capabilityId}
+              refreshKey={refreshKey}
+              onNavigate={navigateTo}
+            />
+          </ErrorBoundary>
         )}
 
         {route.kind === "run" && (
-          <RunMonitorPage capabilityId={route.capabilityId} jobId={route.jobId} />
+          <ErrorBoundary
+            resetKey={`run:${route.capabilityId}:${route.jobId}`}
+            title="Unable to render run monitor"
+            backHref={`#/capabilities/${encodeURIComponent(route.capabilityId)}`}
+            backLabel="Back to Capability"
+          >
+            <RunMonitorPage capabilityId={route.capabilityId} jobId={route.jobId} />
+          </ErrorBoundary>
         )}
 
         {route.kind === "not-found" && (
