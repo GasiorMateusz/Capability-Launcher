@@ -43,7 +43,18 @@ const SAMPLE_RUNS: RunListResponseDTO = {
       status: "running",
       interactive: false,
       exit_code: null,
+      queued_at: null,
       started_at: "2026-11-28T11:05:00Z",
+      finished_at: null,
+    },
+    {
+      job_id: "run_queued_3",
+      capability_id: "csv-cleaner",
+      status: "queued",
+      interactive: false,
+      exit_code: null,
+      queued_at: "2026-11-28T11:05:01Z",
+      started_at: null,
       finished_at: null,
     },
     {
@@ -52,12 +63,15 @@ const SAMPLE_RUNS: RunListResponseDTO = {
       status: "completed",
       interactive: false,
       exit_code: 0,
+      queued_at: null,
       started_at: "2026-11-28T10:00:00Z",
       finished_at: "2026-11-28T10:00:05Z",
     },
   ],
   active_count: 1,
   max_concurrent: 5,
+  queued_count: 1,
+  max_queued: 50,
 };
 
 function jsonResponse(payload: unknown, status = 200): Response {
@@ -134,13 +148,27 @@ describe("CatalogPage", () => {
                 job_id: "run_active_1",
                 capability_id: "csv-cleaner",
                 status: "killed",
+                interactive: false,
                 exit_code: null,
+                queued_at: null,
                 started_at: "2026-11-28T11:05:00Z",
                 finished_at: "2026-11-28T11:06:00Z",
+              },
+              {
+                job_id: "run_queued_3",
+                capability_id: "csv-cleaner",
+                status: "queued",
+                interactive: false,
+                exit_code: null,
+                queued_at: "2026-11-28T11:05:01Z",
+                started_at: null,
+                finished_at: null,
               },
             ],
             active_count: 0,
             max_concurrent: 5,
+            queued_count: 1,
+            max_queued: 50,
           }),
         );
       }
@@ -154,6 +182,7 @@ describe("CatalogPage", () => {
 
     await waitFor(() => {
       expect(screen.getByText("1 / 5 active")).toBeInTheDocument();
+      expect(screen.getByText("1 / 50 queued")).toBeInTheDocument();
     });
 
     const summary = screen.getByText("Runs").closest("summary");
@@ -164,6 +193,14 @@ describe("CatalogPage", () => {
 
     const activeLink = screen.getByRole("link", { name: "run_active_1" });
     expect(activeLink).toHaveAttribute("href", "#/capabilities/csv-cleaner/runs/run_active_1");
+    const queuedLink = screen.getByRole("link", { name: "run_queued_3" });
+    expect(queuedLink).toHaveAttribute("href", "#/capabilities/csv-cleaner/runs/run_queued_3");
+    const queuedRow = queuedLink.closest("li");
+    expect(queuedRow).not.toBeNull();
+    if (queuedRow !== null) {
+      expect(within(queuedRow).getByText("queued")).toBeInTheDocument();
+      expect(within(queuedRow).getByRole("button", { name: "Cancel" })).toBeInTheDocument();
+    }
     expect(screen.getByRole("link", { name: "run_done_2" })).toHaveAttribute(
       "href",
       "#/capabilities/older-tool/runs/run_done_2",
@@ -218,7 +255,15 @@ describe("CatalogPage", () => {
         return Promise.resolve(jsonResponse([capsCalls === 1 ? buildingCap : readyCap]));
       }
       if (url === "/api/runs") {
-        return Promise.resolve(jsonResponse({ items: [], active_count: 0, max_concurrent: 5 }));
+        return Promise.resolve(
+          jsonResponse({
+            items: [],
+            active_count: 0,
+            max_concurrent: 5,
+            queued_count: 0,
+            max_queued: 50,
+          }),
+        );
       }
       return Promise.resolve(jsonResponse({ detail: "Not found" }, 404));
     });
@@ -244,5 +289,71 @@ describe("CatalogPage", () => {
       await vi.advanceTimersByTimeAsync(5000);
     });
     expect(capsCalls).toBe(2);
+  });
+
+  it("cancels a queued run from the Runs panel after confirm", async () => {
+    const user = userEvent.setup();
+    const confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(true);
+
+    let runsCallCount = 0;
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url === "/api/capabilities") {
+        return Promise.resolve(jsonResponse(CAPS_READY));
+      }
+      if (url === "/api/runs") {
+        runsCallCount += 1;
+        if (runsCallCount === 1) {
+          return Promise.resolve(jsonResponse(SAMPLE_RUNS));
+        }
+        return Promise.resolve(
+          jsonResponse({
+            items: [
+              {
+                job_id: "run_queued_3",
+                capability_id: "csv-cleaner",
+                status: "killed",
+                interactive: false,
+                exit_code: null,
+                queued_at: "2026-11-28T11:05:01Z",
+                started_at: null,
+                finished_at: "2026-11-28T11:05:05Z",
+              },
+            ],
+            active_count: 1,
+            max_concurrent: 5,
+            queued_count: 0,
+            max_queued: 50,
+          }),
+        );
+      }
+      if (url === "/api/runs/run_queued_3" && init?.method === "DELETE") {
+        return Promise.resolve(new Response(null, { status: 204 }));
+      }
+      return Promise.resolve(jsonResponse({ detail: "Not found" }, 404));
+    });
+
+    render(<CatalogPage refreshKey={0} />);
+
+    await waitFor(() => {
+      expect(screen.getByText("1 / 50 queued")).toBeInTheDocument();
+    });
+
+    const summary = screen.getByText("Runs").closest("summary");
+    if (summary !== null) {
+      await user.click(summary);
+    }
+
+    const queuedRow = screen.getByRole("link", { name: "run_queued_3" }).closest("li");
+    expect(queuedRow).not.toBeNull();
+    if (queuedRow !== null) {
+      await user.click(within(queuedRow).getByRole("button", { name: "Cancel" }));
+    }
+
+    expect(confirmSpy).toHaveBeenCalledWith("Cancel queued job run_queued_3?");
+    await waitFor(() => {
+      expect(screen.getByText("0 / 50 queued")).toBeInTheDocument();
+    });
+    expect(fetchSpy).toHaveBeenCalledWith("/api/runs/run_queued_3", { method: "DELETE" });
   });
 });

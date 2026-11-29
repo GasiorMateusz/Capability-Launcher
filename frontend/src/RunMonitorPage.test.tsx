@@ -282,4 +282,61 @@ describe("RunMonitorPage", () => {
     });
     expect(fetchSpy).toHaveBeenCalledWith("/api/runs/run_kill_1", { method: "DELETE" });
   });
+
+  it("renders queued state, streams once started, and cancels a queued job", async () => {
+    const user = userEvent.setup();
+    const confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(true);
+
+    const queuedEntity: RunEntity = {
+      job_id: "run_q_1",
+      capability_id: "csv-cleaner",
+      status: "queued",
+      interactive: false,
+      exit_code: null,
+      queued_at: "2026-11-28T12:00:00Z",
+      started_at: null,
+      finished_at: null,
+    };
+    const cancelledEntity: RunEntity = {
+      ...queuedEntity,
+      status: "killed",
+      finished_at: "2026-11-28T12:00:05Z",
+    };
+
+    let runCalls = 0;
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url === "/api/runs/run_q_1" && init?.method === "DELETE") {
+        return Promise.resolve(new Response(null, { status: 204 }));
+      }
+      if (url === "/api/runs/run_q_1") {
+        runCalls += 1;
+        return Promise.resolve(jsonResponse(runCalls === 1 ? queuedEntity : cancelledEntity));
+      }
+      if (url === "/api/runs/run_q_1/artifacts") {
+        return Promise.resolve(jsonResponse([]));
+      }
+      return Promise.resolve(jsonResponse({ detail: "Not found" }, 404));
+    });
+
+    render(<RunMonitorPage capabilityId="csv-cleaner" jobId="run_q_1" />);
+
+    await waitFor(() => {
+      expect(screen.getByText("queued")).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Cancel" })).toBeInTheDocument();
+    });
+
+    expect(screen.getByLabelText("Execution log output")).toHaveTextContent(
+      "Queued — waiting for an available execution slot...",
+    );
+
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+
+    expect(confirmSpy).toHaveBeenCalledWith("Cancel queued job run_q_1?");
+    await waitFor(() => {
+      expect(screen.getByText("killed")).toBeInTheDocument();
+    });
+    expect(fetchSpy).toHaveBeenCalledWith("/api/runs/run_q_1", { method: "DELETE" });
+    expect(screen.queryByRole("button", { name: "Cancel" })).not.toBeInTheDocument();
+  });
 });

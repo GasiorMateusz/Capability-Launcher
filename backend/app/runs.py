@@ -52,7 +52,7 @@ _SSE_POLL_INTERVAL_SECONDS = 0.05
 _PARTIAL_LINE_FLUSH_TICKS = 2
 _MAX_STDIN_BYTES = 65536
 _UPLOAD_CHUNK_SIZE = 1024 * 1024
-_TERMINAL_RUN_STATUSES: frozenset[str] = frozenset({"completed", "failed", "killed", "timed_out"})
+_SSE_KEEPALIVE_SECONDS = 15.0
 _WIN_PROCESS_SET_QUOTA = 0x0100
 _WIN_PROCESS_TERMINATE = 0x0001
 _WIN_JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
@@ -111,14 +111,18 @@ class _ManagedRun:
 
 
 _active_runs: dict[str, _ManagedRun] = {}
+_queued_runs: deque[_ManagedRun] = deque()
 _finished_runs: deque[_ManagedRun] = deque(maxlen=500)
 _run_slot_lock = asyncio.Lock()
+_shutting_down = False
 
 
 def has_active_runs(capability_id: str) -> bool:
-    """Return whether the given capability ID currently has running jobs."""
+    """Return whether the given capability ID currently has running or queued jobs."""
     normalized = capability_id.lower()
-    return any(run.entity.capability_id == normalized for run in _active_runs.values())
+    return any(run.entity.capability_id == normalized for run in _active_runs.values()) or any(
+        run.entity.capability_id == normalized for run in _queued_runs
+    )
 
 
 def _prune_directory_contents(directory: Path) -> None:
@@ -138,12 +142,14 @@ def _prune_runtime_dirs(data_dir: Path) -> None:
 
 async def startup() -> None:
     """Prune stale run artifacts/logs and reset run state on startup."""
-    global _finished_runs, _run_slot_lock
+    global _finished_runs, _run_slot_lock, _shutting_down
     settings = get_settings()
     await asyncio.to_thread(_prune_runtime_dirs, settings.data_dir)
     _active_runs.clear()
+    _queued_runs.clear()
     _finished_runs = deque(maxlen=max(0, settings.max_finished_runs))
     _run_slot_lock = asyncio.Lock()
+    _shutting_down = False
 
 
 def _close_stdin_nonblocking(managed: _ManagedRun) -> None:
@@ -155,7 +161,15 @@ def _close_stdin_nonblocking(managed: _ManagedRun) -> None:
 
 
 async def shutdown() -> None:
-    """Terminate any active subprocesses cleanly on application shutdown."""
+    """Cancel queued jobs and terminate active subprocesses cleanly on shutdown."""
+    global _shutting_down
+    _shutting_down = True
+    async with _run_slot_lock:
+        queued_snapshot = list(_queued_runs)
+        _queued_runs.clear()
+        for managed in queued_snapshot:
+            await _finalize_terminal_run(managed, "killed", None)
+
     active_snapshot = list(_active_runs.values())
     for managed in active_snapshot:
         managed.kill_requested = True
@@ -171,6 +185,21 @@ async def shutdown() -> None:
     _active_runs.clear()
 
 
+def _get_queued_run(job_id: str) -> _ManagedRun | None:
+    for managed in _queued_runs:
+        if managed.entity.job_id == job_id:
+            return managed
+    return None
+
+
+def _pop_queued_run(job_id: str) -> _ManagedRun | None:
+    for managed in _queued_runs:
+        if managed.entity.job_id == job_id:
+            _queued_runs.remove(managed)
+            return managed
+    return None
+
+
 def _get_finished_run(job_id: str) -> _ManagedRun | None:
     for managed in _finished_runs:
         if managed.entity.job_id == job_id:
@@ -182,6 +211,9 @@ def _get_run(job_id: str) -> _ManagedRun | None:
     active = _active_runs.get(job_id)
     if active is not None:
         return active
+    queued = _get_queued_run(job_id)
+    if queued is not None:
+        return queued
     return _get_finished_run(job_id)
 
 
@@ -558,10 +590,166 @@ def _append_exit_footer(
     final_status: str,
     exit_code: int | None,
     finished_at: datetime,
+    prefix: str | None = None,
 ) -> None:
-    footer = f"\n[run {final_status}] exit_code={exit_code} finished_at={finished_at.isoformat()}\n"
+    note = f"{prefix}\n" if prefix else ""
+    footer = (
+        f"{note}\n[run {final_status}] exit_code={exit_code} "
+        f"finished_at={finished_at.isoformat()}\n"
+    )
     with log_path.open("a", encoding="utf-8") as log_handle:
         log_handle.write(footer)
+
+
+async def _finalize_terminal_run(
+    managed: _ManagedRun,
+    final_status: Literal["completed", "failed", "killed", "timed_out"],
+    exit_code: int | None,
+    *,
+    log_prefix: str | None = None,
+) -> None:
+    finished_at = datetime.now(UTC)
+    with contextlib.suppress(OSError):
+        await asyncio.to_thread(
+            _append_exit_footer,
+            managed.log_path,
+            final_status,
+            exit_code,
+            finished_at,
+            log_prefix,
+        )
+    managed.entity = managed.entity.model_copy(
+        update={
+            "status": final_status,
+            "exit_code": exit_code,
+            "finished_at": finished_at,
+        }
+    )
+    _finished_runs.append(managed)
+    managed.done_event.set()
+
+
+async def _spawn_subprocess(
+    python_exe: Path,
+    entrypoint_path: Path,
+    job_dir: Path,
+    env: dict[str, str],
+    log_path: Path,
+    *,
+    interactive: bool = False,
+) -> tuple[asyncio.subprocess.Process, int | None]:
+    win_job_handle: int | None = None
+    stdin_mode = asyncio.subprocess.PIPE if interactive else asyncio.subprocess.DEVNULL
+    log_handle = log_path.open("ab")
+    try:
+        if os.name == "nt":
+            creationflags: int = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            proc = await asyncio.create_subprocess_exec(
+                str(python_exe),
+                str(entrypoint_path),
+                cwd=str(job_dir),
+                env=env,
+                stdin=stdin_mode,
+                stdout=log_handle,
+                stderr=asyncio.subprocess.STDOUT,
+                creationflags=creationflags,
+            )
+            win_job_handle = _create_and_assign_win_job(proc.pid)
+        else:
+            proc = await asyncio.create_subprocess_exec(
+                str(python_exe),
+                str(entrypoint_path),
+                cwd=str(job_dir),
+                env=env,
+                stdin=stdin_mode,
+                stdout=log_handle,
+                stderr=asyncio.subprocess.STDOUT,
+                start_new_session=True,
+            )
+    finally:
+        if not log_handle.closed:
+            log_handle.close()
+    return proc, win_job_handle
+
+
+def _activate_managed_run(
+    managed: _ManagedRun,
+    proc: asyncio.subprocess.Process,
+    win_job_handle: int | None,
+    timeout_seconds: int,
+    *,
+    interactive: bool = False,
+) -> None:
+    managed.process = proc
+    managed.stdin = proc.stdin if interactive else None
+    managed.win_job_handle = win_job_handle
+    managed.entity = managed.entity.model_copy(
+        update={
+            "status": "running",
+            "started_at": datetime.now(UTC),
+        }
+    )
+    _active_runs[managed.entity.job_id] = managed
+    managed.monitor_task = asyncio.create_task(_monitor_run(managed, timeout_seconds))
+
+
+async def _dispatch_queued_runs_locked() -> None:
+    if _shutting_down:
+        return
+    settings = get_settings()
+    while _queued_runs and len(_active_runs) < settings.max_concurrent_executions:
+        managed = _queued_runs.popleft()
+        record = get_capability_record(managed.entity.capability_id)
+        if record is None or record.dto.build_status != "ready":
+            await _finalize_terminal_run(
+                managed,
+                "failed",
+                None,
+                log_prefix=(
+                    f"[queue error] Capability '{managed.entity.capability_id}' is not ready."
+                ),
+            )
+            continue
+
+        python_exe, venv_bin = _resolve_python_executable(record)
+        if record.uses_venv and not python_exe.is_file():
+            await _finalize_terminal_run(
+                managed,
+                "failed",
+                None,
+                log_prefix=(
+                    f"[queue error] Capability '{record.dto.id}' virtual environment is missing."
+                ),
+            )
+            continue
+
+        params_path = managed.job_dir / "params.json"
+        env = _build_sanitized_env(managed.job_dir, params_path, venv_bin)
+        try:
+            proc, win_job_handle = await _spawn_subprocess(
+                python_exe,
+                record.entrypoint_path,
+                managed.job_dir,
+                env,
+                managed.log_path,
+                interactive=record.dto.interactive,
+            )
+        except OSError as exc:
+            await _finalize_terminal_run(
+                managed,
+                "failed",
+                None,
+                log_prefix=f"[queue error] Failed to start capability subprocess: {exc}",
+            )
+            continue
+
+        _activate_managed_run(
+            managed,
+            proc,
+            win_job_handle,
+            settings.execution_timeout_seconds,
+            interactive=record.dto.interactive,
+        )
 
 
 async def _monitor_run(managed: _ManagedRun, timeout_seconds: int) -> None:
@@ -599,25 +787,10 @@ async def _monitor_run(managed: _ManagedRun, timeout_seconds: int) -> None:
         if managed.win_job_handle is not None:
             _close_win_job(managed.win_job_handle)
             managed.win_job_handle = None
-        finished_at = datetime.now(UTC)
-        with contextlib.suppress(OSError):
-            await asyncio.to_thread(
-                _append_exit_footer,
-                managed.log_path,
-                final_status,
-                exit_code,
-                finished_at,
-            )
-        managed.entity = managed.entity.model_copy(
-            update={
-                "status": final_status,
-                "exit_code": exit_code,
-                "finished_at": finished_at,
-            }
-        )
-        _active_runs.pop(managed.entity.job_id, None)
-        _finished_runs.append(managed)
-        managed.done_event.set()
+        async with _run_slot_lock:
+            _active_runs.pop(managed.entity.job_id, None)
+            await _finalize_terminal_run(managed, final_status, exit_code)
+            await _dispatch_queued_runs_locked()
 
 
 def _parse_schema_fields(
@@ -645,15 +818,21 @@ def _parse_schema_fields(
 
 @router.get("/api/runs", response_model=RunListResponseDTO)
 async def list_runs() -> RunListResponseDTO:
-    """List active and bounded finished runs sorted newest started_at first."""
+    """List active, queued, and bounded finished runs sorted newest first."""
     settings = get_settings()
     all_entities = [managed.entity for managed in _active_runs.values()]
+    all_entities.extend(managed.entity for managed in _queued_runs)
     all_entities.extend(managed.entity for managed in _finished_runs)
-    all_entities.sort(key=lambda item: item.started_at, reverse=True)
+    all_entities.sort(
+        key=lambda item: item.started_at or item.queued_at or datetime.min.replace(tzinfo=UTC),
+        reverse=True,
+    )
     return RunListResponseDTO(
         items=all_entities,
         active_count=len(_active_runs),
         max_concurrent=settings.max_concurrent_executions,
+        queued_count=len(_queued_runs),
+        max_queued=settings.max_queued_runs,
     )
 
 
@@ -663,7 +842,7 @@ async def list_runs() -> RunListResponseDTO:
     status_code=status.HTTP_202_ACCEPTED,
 )
 async def start_run(capability_id: str, request: Request) -> RunEntity:
-    """Validate inputs, stage files, and spawn an isolated capability subprocess."""
+    """Validate inputs, stage files, and spawn or queue an isolated capability subprocess."""
     record = get_capability_record(capability_id)
     if record is None:
         raise HTTPException(
@@ -691,11 +870,15 @@ async def start_run(capability_id: str, request: Request) -> RunEntity:
         )
 
     settings = get_settings()
-    if len(_active_runs) >= settings.max_concurrent_executions:
+    if (
+        len(_active_runs) >= settings.max_concurrent_executions
+        and len(_queued_runs) >= settings.max_queued_runs
+    ):
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             detail=(
-                f"Maximum concurrent executions ({settings.max_concurrent_executions}) reached."
+                f"Maximum concurrent executions ({settings.max_concurrent_executions}) "
+                f"and queue capacity ({settings.max_queued_runs}) reached."
             ),
         )
 
@@ -804,16 +987,18 @@ async def start_run(capability_id: str, request: Request) -> RunEntity:
     validated_params: dict[str, Any] = validated_model.model_dump(exclude_none=True)
 
     async with _run_slot_lock:
-        if len(_active_runs) >= settings.max_concurrent_executions:
+        slot_available = len(_active_runs) < settings.max_concurrent_executions
+        if not slot_available and len(_queued_runs) >= settings.max_queued_runs:
             raise HTTPException(
                 status_code=status.HTTP_429_TOO_MANY_REQUESTS,
                 detail=(
-                    f"Maximum concurrent executions ({settings.max_concurrent_executions}) reached."
+                    f"Maximum concurrent executions ({settings.max_concurrent_executions}) "
+                    f"and queue capacity ({settings.max_queued_runs}) reached."
                 ),
             )
 
         job_id = f"run_{uuid.uuid4().hex[:12]}"
-        while job_id in _active_runs:
+        while job_id in _active_runs or _get_queued_run(job_id) is not None:
             job_id = f"run_{uuid.uuid4().hex[:12]}"
 
         job_dir = settings.data_dir / "runs" / job_id
@@ -855,66 +1040,62 @@ async def start_run(capability_id: str, request: Request) -> RunEntity:
             params_path = job_dir / "params.json"
             params_path.write_text(json.dumps(validated_params, indent=2), encoding="utf-8")
 
-            env = _build_sanitized_env(job_dir, params_path, venv_bin)
-            stdin_mode = (
-                asyncio.subprocess.PIPE if record.dto.interactive else asyncio.subprocess.DEVNULL
-            )
-            log_handle = log_path.open("ab")
-            try:
-                if os.name == "nt":
-                    creationflags: int = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-                    proc = await asyncio.create_subprocess_exec(
-                        str(python_exe),
-                        str(record.entrypoint_path),
-                        cwd=str(job_dir),
-                        env=env,
-                        stdin=stdin_mode,
-                        stdout=log_handle,
-                        stderr=asyncio.subprocess.STDOUT,
-                        creationflags=creationflags,
+            if slot_available:
+                env = _build_sanitized_env(job_dir, params_path, venv_bin)
+                try:
+                    proc, win_job_handle = await _spawn_subprocess(
+                        python_exe,
+                        record.entrypoint_path,
+                        job_dir,
+                        env,
+                        log_path,
+                        interactive=record.dto.interactive,
                     )
-                    win_job_handle = _create_and_assign_win_job(proc.pid)
-                else:
-                    proc = await asyncio.create_subprocess_exec(
-                        str(python_exe),
-                        str(record.entrypoint_path),
-                        cwd=str(job_dir),
-                        env=env,
-                        stdin=stdin_mode,
-                        stdout=log_handle,
-                        stderr=asyncio.subprocess.STDOUT,
-                        start_new_session=True,
-                    )
-            except OSError as exc:
-                raise HTTPException(
-                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                    detail=f"Failed to start capability subprocess: {exc}",
-                ) from exc
-            finally:
-                if not log_handle.closed:
-                    log_handle.close()
+                except OSError as exc:
+                    raise HTTPException(
+                        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                        detail=f"Failed to start capability subprocess: {exc}",
+                    ) from exc
 
-            entity = RunEntity(
-                job_id=job_id,
-                capability_id=record.dto.id,
-                status="running",
-                interactive=record.dto.interactive,
-                exit_code=None,
-                started_at=datetime.now(UTC),
-                finished_at=None,
-            )
-            managed = _ManagedRun(
-                entity=entity,
-                job_dir=job_dir,
-                log_path=log_path,
-                process=proc,
-                stdin=proc.stdin if record.dto.interactive else None,
-                win_job_handle=win_job_handle,
-            )
-            _active_runs[job_id] = managed
-            managed.monitor_task = asyncio.create_task(
-                _monitor_run(managed, settings.execution_timeout_seconds)
-            )
+                entity = RunEntity(
+                    job_id=job_id,
+                    capability_id=record.dto.id,
+                    status="running",
+                    interactive=record.dto.interactive,
+                    exit_code=None,
+                    queued_at=None,
+                    started_at=datetime.now(UTC),
+                    finished_at=None,
+                )
+                managed = _ManagedRun(
+                    entity=entity,
+                    job_dir=job_dir,
+                    log_path=log_path,
+                )
+                _activate_managed_run(
+                    managed,
+                    proc,
+                    win_job_handle,
+                    settings.execution_timeout_seconds,
+                    interactive=record.dto.interactive,
+                )
+            else:
+                entity = RunEntity(
+                    job_id=job_id,
+                    capability_id=record.dto.id,
+                    status="queued",
+                    interactive=record.dto.interactive,
+                    exit_code=None,
+                    queued_at=datetime.now(UTC),
+                    started_at=None,
+                    finished_at=None,
+                )
+                managed = _ManagedRun(
+                    entity=entity,
+                    job_dir=job_dir,
+                    log_path=log_path,
+                )
+                _queued_runs.append(managed)
         except BaseException:
             if proc is not None and proc.returncode is None:
                 with contextlib.suppress(BaseException):
@@ -925,7 +1106,7 @@ async def start_run(capability_id: str, request: Request) -> RunEntity:
             log_path.unlink(missing_ok=True)
             raise
 
-    return entity
+    return managed.entity
 
 
 @router.get("/api/runs/{job_id}", response_model=RunEntity)
@@ -942,18 +1123,23 @@ async def get_run(job_id: str) -> RunEntity:
 
 @router.delete("/api/runs/{job_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def kill_run(job_id: str) -> Response:
-    """Terminate a running job's process group cleanly within < 1 second."""
-    managed = _active_runs.get(job_id)
-    if managed is None:
-        if _get_finished_run(job_id) is not None:
+    """Cancel a queued job or terminate a running job's process group cleanly."""
+    async with _run_slot_lock:
+        managed = _active_runs.get(job_id)
+        if managed is None:
+            queued = _pop_queued_run(job_id)
+            if queued is not None:
+                await _finalize_terminal_run(queued, "killed", None)
+                return Response(status_code=status.HTTP_204_NO_CONTENT)
+            if _get_finished_run(job_id) is not None:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=f"Run '{job_id}' has already finished.",
+                )
             raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail=f"Run '{job_id}' has already finished.",
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Run '{job_id}' not found.",
             )
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Run '{job_id}' not found.",
-        )
 
     if managed.kill_requested:
         raise HTTPException(
@@ -980,6 +1166,11 @@ async def kill_run(job_id: str) -> Response:
 
 
 def _check_stdin_ready(managed: _ManagedRun, job_id: str) -> asyncio.StreamWriter:
+    if managed.entity.status == "queued":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Run '{job_id}' is still queued.",
+        )
     if (
         managed.done_event.is_set()
         or managed.entity.status != "running"
@@ -1045,6 +1236,10 @@ async def _stream_log_events(managed: _ManagedRun) -> AsyncIterator[str]:
     offset = 0
     buffer = b""
     idle_ticks = 0
+    idle_elapsed = 0.0
+
+    if managed.entity.status == "queued" and not managed.done_event.is_set():
+        yield ": queued\n\n"
 
     while True:
         chunk = b""
@@ -1053,6 +1248,7 @@ async def _stream_log_events(managed: _ManagedRun) -> AsyncIterator[str]:
                 handle.seek(offset)
                 chunk = handle.read()
         if chunk:
+            idle_elapsed = 0.0
             offset += len(chunk)
             buffer += chunk
             idle_ticks = 0
@@ -1086,7 +1282,7 @@ async def _stream_log_events(managed: _ManagedRun) -> AsyncIterator[str]:
 
             entity = managed.entity
             final_status: Literal["completed", "failed", "killed", "timed_out"]
-            if entity.status in _TERMINAL_RUN_STATUSES and entity.status != "running":
+            if entity.status != "queued" and entity.status != "running":
                 final_status = entity.status
             else:
                 final_status = "failed"
@@ -1099,6 +1295,10 @@ async def _stream_log_events(managed: _ManagedRun) -> AsyncIterator[str]:
             break
 
         await asyncio.sleep(_SSE_POLL_INTERVAL_SECONDS)
+        idle_elapsed += _SSE_POLL_INTERVAL_SECONDS
+        if idle_elapsed >= _SSE_KEEPALIVE_SECONDS:
+            idle_elapsed = 0.0
+            yield ": keepalive\n\n"
 
 
 @router.get("/api/runs/{job_id}/stream")

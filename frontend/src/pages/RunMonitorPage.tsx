@@ -15,6 +15,7 @@ import type { ArtifactItemDTO, RunEntity } from "../models";
 import { formatBytes, formatUtcTimestamp, getErrorMessage } from "../schema";
 
 const MAX_LOG_LINES = 2000;
+const QUEUED_POLL_INTERVAL_MS = 2000;
 
 export interface RunMonitorPageProps {
   capabilityId: string;
@@ -110,6 +111,19 @@ export function RunMonitorPage({ capabilityId, jobId }: RunMonitorPageProps) {
   }, [fetchRunDetails, refreshArtifacts]);
 
   const hasRun = run !== null;
+  const isQueued = run?.status === "queued";
+
+  useEffect(() => {
+    if (!isQueued) {
+      return undefined;
+    }
+    const timerId = window.setInterval(() => {
+      void fetchRunDetails();
+    }, QUEUED_POLL_INTERVAL_MS);
+    return () => {
+      window.clearInterval(timerId);
+    };
+  }, [isQueued, fetchRunDetails]);
 
   useEffect(() => {
     if (notFound || !hasRun) {
@@ -210,7 +224,9 @@ export function RunMonitorPage({ capabilityId, jobId }: RunMonitorPageProps) {
     if (run === null) {
       return;
     }
-    if (!window.confirm(`Kill running job ${run.job_id}?`)) {
+    const queued = run.status === "queued";
+    const prompt = queued ? `Cancel queued job ${run.job_id}?` : `Kill running job ${run.job_id}?`;
+    if (!window.confirm(prompt)) {
       return;
     }
     setKilling(true);
@@ -220,7 +236,9 @@ export function RunMonitorPage({ capabilityId, jobId }: RunMonitorPageProps) {
       await fetchRunDetails();
       await refreshArtifacts();
     } catch (err: unknown) {
-      setActionError(getErrorMessage(err, "Failed to kill run."));
+      setActionError(
+        getErrorMessage(err, queued ? "Failed to cancel run." : "Failed to kill run."),
+      );
     } finally {
       setKilling(false);
     }
@@ -267,7 +285,7 @@ export function RunMonitorPage({ capabilityId, jobId }: RunMonitorPageProps) {
           </div>
 
           <div className="run-header-actions">
-            {run.status === "running" && (
+            {(run.status === "running" || run.status === "queued") && (
               <button
                 type="button"
                 className="btn btn-danger"
@@ -276,7 +294,13 @@ export function RunMonitorPage({ capabilityId, jobId }: RunMonitorPageProps) {
                   void handleKill();
                 }}
               >
-                {killing ? "Killing..." : "Kill"}
+                {killing
+                  ? run.status === "queued"
+                    ? "Cancelling..."
+                    : "Killing..."
+                  : run.status === "queued"
+                    ? "Cancel"
+                    : "Kill"}
               </button>
             )}
             <a
@@ -298,6 +322,12 @@ export function RunMonitorPage({ capabilityId, jobId }: RunMonitorPageProps) {
             <dt>Exit Code</dt>
             <dd className="mono">{exitCodeLabel}</dd>
           </div>
+          {run.queued_at !== null && run.queued_at !== undefined && (
+            <div>
+              <dt>Queued</dt>
+              <dd>{formatUtcTimestamp(run.queued_at)}</dd>
+            </div>
+          )}
           <div>
             <dt>Started</dt>
             <dd>{formatUtcTimestamp(run.started_at)}</dd>
@@ -319,15 +349,23 @@ export function RunMonitorPage({ capabilityId, jobId }: RunMonitorPageProps) {
         <div className="section-heading-row">
           <h2>Execution Log</h2>
           <span className="muted-note">
-            {streamEnded ? "Stream closed" : "Streaming live"} (showing up to{" "}
-            {String(MAX_LOG_LINES)} lines)
+            {streamEnded
+              ? "Stream closed"
+              : run.status === "queued"
+                ? "Queued (waiting for worker slot)"
+                : "Streaming live"}{" "}
+            (showing up to {String(MAX_LOG_LINES)} lines)
           </span>
         </div>
 
         {streamWarning !== null && <p className="warning-note">{streamWarning}</p>}
 
         <pre ref={logPreRef} className="log-viewer" aria-label="Execution log output">
-          {logLines.length > 0 ? logLines.join("\n") : "Waiting for output..."}
+          {logLines.length > 0
+            ? logLines.join("\n")
+            : run.status === "queued"
+              ? "Queued — waiting for an available execution slot..."
+              : "Waiting for output..."}
         </pre>
 
         {run.interactive && (
@@ -350,11 +388,13 @@ export function RunMonitorPage({ capabilityId, jobId }: RunMonitorPageProps) {
                 setStdinValue(e.target.value);
               }}
               placeholder={
-                run.status !== "running"
-                  ? "Run finished (stdin closed)"
-                  : stdinClosed
-                    ? "EOF sent (stdin closed)"
-                    : "Type input and press Enter to send to stdin..."
+                run.status === "queued"
+                  ? "Run queued (stdin available once running)"
+                  : run.status !== "running"
+                    ? "Run finished (stdin closed)"
+                    : stdinClosed
+                      ? "EOF sent (stdin closed)"
+                      : "Type input and press Enter to send to stdin..."
               }
               disabled={stdinDisabled}
             />

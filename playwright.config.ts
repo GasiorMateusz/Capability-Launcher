@@ -49,6 +49,7 @@ export default defineConfig({
       PORT: String(port),
       LOG_LEVEL: "INFO",
       MAX_CONCURRENT_EXECUTIONS: "2",
+      MAX_QUEUED_RUNS: "0",
       BUILD_TIMEOUT_SECONDS: "120",
       EXECUTION_TIMEOUT_SECONDS: "60",
       MAX_UPLOAD_SIZE_MB: "50",

@@ -13,6 +13,7 @@ class Settings:
 
     data_dir: Path
     max_concurrent_executions: int
+    max_queued_runs: int
     execution_timeout_seconds: int
     build_timeout_seconds: int
     max_upload_size_mb: int
@@ -50,6 +51,7 @@ def get_settings() -> Settings:
     return Settings(
         data_dir=Path(raw_data_dir),
         max_concurrent_executions=_get_int("MAX_CONCURRENT_EXECUTIONS", 5),
+        max_queued_runs=max(0, _get_int("MAX_QUEUED_RUNS", 50)),
         execution_timeout_seconds=_get_int("EXECUTION_TIMEOUT_SECONDS", 1800),
         build_timeout_seconds=_get_int("BUILD_TIMEOUT_SECONDS", 300),
         max_upload_size_mb=_get_int("MAX_UPLOAD_SIZE_MB", 50),

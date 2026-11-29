@@ -15,7 +15,7 @@ Capability Launcher is a zero-auth React + TypeScript web UI served as static fi
 ### 1. Capability Catalog View (`#/`)
 - **Purpose**: Discover/filter capabilities, monitor active/recent runs, and open the `.zip` upload modal.
 - **Content**:
-  - Native `<details>` **Runs Panel** (`GET /api/runs`): shows capacity (`active_count/max_concurrent`), active runs (`job_id`, `capability_id`, `status`, inline `"Kill"`), and finished runs linking to `#/capabilities/:id/runs/:jobId`.
+  - Native `<details>` **Runs Panel** (`GET /api/runs`): shows capacity (`active_count/max_concurrent`, `queued_count/max_queued`), active & queued runs (`job_id`, `capability_id`, `status`, inline `"Kill"` / `"Cancel"`), and finished runs linking to `#/capabilities/:id/runs/:jobId`.
   - **Capability Card Grid** (`GET /api/capabilities`, sorted `updated_at` desc, filtered client-side by keyword and tags): `title`, `version`, `build_status`, `description`, `author`, `tags`, `updated_at`.
 
 ### 2. Capability Detail & Run Configuration View (`#/capabilities/:id`)
