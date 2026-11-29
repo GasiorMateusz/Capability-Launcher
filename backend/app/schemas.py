@@ -35,6 +35,12 @@ class HealthResponse(BaseModel):
     status: Literal["ok"]
 
 
+class ErrorResponse(BaseModel):
+    """Standard API error payload (`{\"detail\": \"<message>\" | [...]}`)."""
+
+    detail: str | list[dict[str, Any]]
+
+
 class RunEntity(BaseModel):
     """In-memory execution entity (logs/workspace live under DATA_DIR during active lifecycle)."""
 

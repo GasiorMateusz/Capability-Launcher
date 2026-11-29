@@ -21,8 +21,8 @@ Teams maintaining internal Python scripts face recurring bottlenecks:
 
 ### 3.1 Startup, Health & Configuration
 - **No authentication required**: Designed as an internal prototype on a trusted network; all UI, API, and SSE endpoints are directly accessible without tokens or login.
-- **Zero-config startup**: Runtime limits (`DATA_DIR=/data`, `MAX_CONCURRENT_EXECUTIONS=5`, `MAX_QUEUED_RUNS=50`, `EXECUTION_TIMEOUT_SECONDS=1800`, `BUILD_TIMEOUT_SECONDS=300`, `MAX_UPLOAD_SIZE_MB=50`, `MAX_FINISHED_RUNS=500`, `LOG_LEVEL=INFO`, `CORS_ORIGINS=""`, `HOST=0.0.0.0`, `PORT=8000`) have built-in defaults with an optional `.env` / `.env.example`.
-- **Health, seed data & boot cleanup**: `GET /api/health` returns `200 OK` (`{"status": "ok"}`). On startup, prune orphaned `<DATA_DIR>/logs` and `<DATA_DIR>/runs` from prior lifecycles, and seed 1–2 stdlib-only example capabilities if `<DATA_DIR>/capabilities/` is empty.
+- **Zero-config startup**: Runtime limits (`DATA_DIR=/data`, `MAX_CONCURRENT_EXECUTIONS=5`, `MAX_QUEUED_RUNS=50`, `EXECUTION_TIMEOUT_SECONDS=1800`, `BUILD_TIMEOUT_SECONDS=300`, `MAX_UPLOAD_SIZE_MB=50`, `MAX_FINISHED_RUNS=500`, `LOG_LEVEL=INFO`, `CORS_ORIGINS=""`, `HOST=0.0.0.0`, `PORT=8000`, `SEED_TEST_EXAMPLES=true`) have built-in defaults with an optional `.env` / `.env.example`.
+- **Health, seed data & boot cleanup**: `GET /api/health` returns `200 OK` (`{"status": "ok"}`). On startup, prune orphaned `<DATA_DIR>/logs` and `<DATA_DIR>/runs` from prior lifecycles, and if `<DATA_DIR>/capabilities/` has no capability directories, seed 2 stdlib-only example capabilities (`hello-world`, `text-stats`) plus valid sample packages from `test/packages/` when `SEED_TEST_EXAMPLES=true`.
 
 ### 3.2 Capability Discovery, Inspection & Export
 - **Catalog landing view**: Lists capabilities (sorted by `updated_at` descending) alongside active and recent finished runs, with client-side keyword/tag filtering.
@@ -42,4 +42,4 @@ Teams maintaining internal Python scripts face recurring bottlenecks:
 
 ## 4. Scope & References
 
-Implementation covers package management, isolated execution, interactive `stdin` for opt-in capabilities, bounded background job queueing, and dynamic UI interaction for internal teams. Authentication and authorization are out of scope. See [api-plan.md](System_Design/api-plan.md), [ui-plan.md](System_Design/ui-plan.md), and [non-functional_requirements.md](System_Design/non-functional_requirements.md) for system design and operational constraints.
+Implementation covers package management, isolated execution, interactive `stdin` for opt-in capabilities, bounded background job queueing, and dynamic UI interaction for internal teams. Authentication and authorization are out of scope. See [api-plan.md](System_Design/api-plan.md), [api-guide.md](api-guide.md), [ui-plan.md](System_Design/ui-plan.md), and [non-functional_requirements.md](System_Design/non-functional_requirements.md) for system design, external API usage, and operational constraints.

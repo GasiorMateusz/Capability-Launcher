@@ -98,3 +98,29 @@ def test_health_endpoint_unwritable_data_dir(
 
     assert response.status_code == 503
     assert "DATA_DIR" in response.json()["detail"]
+
+
+def test_openapi_documents_error_sse_and_multipart_schemas(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("DATA_DIR", str(tmp_path / "data"))
+
+    with TestClient(create_app()) as client:
+        resp = client.get("/openapi.json")
+
+    assert resp.status_code == 200
+    spec = resp.json()
+    schemas = spec["components"]["schemas"]
+    assert "ErrorResponse" in schemas
+    assert "RunExitEventDTO" in schemas
+
+    start_run_op = spec["paths"]["/api/capabilities/{capability_id}/runs"]["post"]
+    multipart_schema = start_run_op["requestBody"]["content"]["multipart/form-data"]["schema"]
+    assert "params" in multipart_schema["properties"]
+    assert start_run_op["responses"]["429"]["content"]["application/json"]["schema"] == {
+        "$ref": "#/components/schemas/ErrorResponse"
+    }
+
+    stream_op = spec["paths"]["/api/runs/{job_id}/stream"]["get"]
+    stream_schema = stream_op["responses"]["200"]["content"]["text/event-stream"]["schema"]
+    assert {"$ref": "#/components/schemas/RunExitEventDTO"} in stream_schema["oneOf"]

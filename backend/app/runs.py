@@ -39,6 +39,7 @@ from app.capabilities import CapabilityRecord, get_capability_record
 from app.config import get_settings
 from app.schemas import (
     ArtifactItemDTO,
+    ErrorResponse,
     RunEntity,
     RunExitEventDTO,
     RunListResponseDTO,
@@ -840,6 +841,61 @@ async def list_runs() -> RunListResponseDTO:
     "/api/capabilities/{capability_id}/runs",
     response_model=RunEntity,
     status_code=status.HTTP_202_ACCEPTED,
+    responses={
+        404: {"model": ErrorResponse, "description": "Capability not found."},
+        409: {
+            "model": ErrorResponse,
+            "description": "Capability is not ready or its virtual environment is missing.",
+        },
+        413: {
+            "model": ErrorResponse,
+            "description": "Uploaded file exceeds MAX_UPLOAD_SIZE_MB.",
+        },
+        422: {
+            "model": ErrorResponse,
+            "description": (
+                "Invalid parameters JSON, schema validation failure, or invalid file upload."
+            ),
+        },
+        429: {
+            "model": ErrorResponse,
+            "description": "Maximum concurrent executions and queue capacity reached.",
+        },
+        500: {
+            "model": ErrorResponse,
+            "description": "Failed to start capability subprocess.",
+        },
+    },
+    openapi_extra={
+        "requestBody": {
+            "required": False,
+            "content": {
+                "multipart/form-data": {
+                    "schema": {
+                        "type": "object",
+                        "properties": {
+                            "params": {
+                                "type": "string",
+                                "default": "{}",
+                                "description": (
+                                    "JSON-encoded object string matching the capability's "
+                                    "non-file parameters_schema properties."
+                                ),
+                            }
+                        },
+                        "additionalProperties": {
+                            "type": "string",
+                            "format": "binary",
+                            "description": (
+                                "Optional file upload parts keyed by each schema property "
+                                'declaring `"format": "file"`.'
+                            ),
+                        },
+                    }
+                }
+            },
+        }
+    },
 )
 async def start_run(capability_id: str, request: Request) -> RunEntity:
     """Validate inputs, stage files, and spawn or queue an isolated capability subprocess."""
@@ -1109,7 +1165,11 @@ async def start_run(capability_id: str, request: Request) -> RunEntity:
     return managed.entity
 
 
-@router.get("/api/runs/{job_id}", response_model=RunEntity)
+@router.get(
+    "/api/runs/{job_id}",
+    response_model=RunEntity,
+    responses={404: {"model": ErrorResponse, "description": "Run not found."}},
+)
 async def get_run(job_id: str) -> RunEntity:
     """Return status, timestamps, and exit code for a run."""
     managed = _get_run(job_id)
@@ -1121,7 +1181,17 @@ async def get_run(job_id: str) -> RunEntity:
     return managed.entity
 
 
-@router.delete("/api/runs/{job_id}", status_code=status.HTTP_204_NO_CONTENT)
+@router.delete(
+    "/api/runs/{job_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    responses={
+        404: {"model": ErrorResponse, "description": "Run not found."},
+        409: {
+            "model": ErrorResponse,
+            "description": "Run has already finished or is already terminating.",
+        },
+    },
+)
 async def kill_run(job_id: str) -> Response:
     """Cancel a queued job or terminate a running job's process group cleanly."""
     async with _run_slot_lock:
@@ -1194,7 +1264,21 @@ def _check_stdin_ready(managed: _ManagedRun, job_id: str) -> asyncio.StreamWrite
     return managed.stdin
 
 
-@router.post("/api/runs/{job_id}/stdin", status_code=status.HTTP_204_NO_CONTENT)
+@router.post(
+    "/api/runs/{job_id}/stdin",
+    status_code=status.HTTP_204_NO_CONTENT,
+    responses={
+        404: {"model": ErrorResponse, "description": "Run not found."},
+        409: {
+            "model": ErrorResponse,
+            "description": "Run is queued/finished, non-interactive, or stdin pipe is closed.",
+        },
+        422: {
+            "model": ErrorResponse,
+            "description": "Stdin payload invalid or exceeds 64 KiB limit.",
+        },
+    },
+)
 async def send_run_stdin(job_id: str, payload: RunStdinRequest) -> Response:
     """Write line-terminated UTF-8 input or EOF to an active interactive run's stdin."""
     managed = _get_run(job_id)
@@ -1301,7 +1385,34 @@ async def _stream_log_events(managed: _ManagedRun) -> AsyncIterator[str]:
             yield ": keepalive\n\n"
 
 
-@router.get("/api/runs/{job_id}/stream")
+@router.get(
+    "/api/runs/{job_id}/stream",
+    responses={
+        200: {
+            "description": (
+                "Server-Sent Events (`text/event-stream`) tailing the run log from byte 0. "
+                "Emits `data: <line>` message events, `: queued` / `: keepalive` comments, "
+                "and a terminal `event: exit` whose `data` JSON matches `RunExitEventDTO`."
+            ),
+            "content": {
+                "text/event-stream": {
+                    "schema": {
+                        "oneOf": [
+                            {
+                                "type": "string",
+                                "description": (
+                                    "Default SSE message event payload (`data: <line>`)."
+                                ),
+                            },
+                            {"$ref": "#/components/schemas/RunExitEventDTO"},
+                        ]
+                    }
+                }
+            },
+        },
+        404: {"model": ErrorResponse, "description": "Run not found."},
+    },
+)
 async def stream_run_log(job_id: str) -> StreamingResponse:
     """Stream live and historical log lines from byte 0 via SSE."""
     managed = _get_run(job_id)
@@ -1320,7 +1431,16 @@ async def stream_run_log(job_id: str) -> StreamingResponse:
     )
 
 
-@router.get("/api/runs/{job_id}/log")
+@router.get(
+    "/api/runs/{job_id}/log",
+    responses={
+        200: {
+            "description": "Plain-text execution log.",
+            "content": {"text/plain": {"schema": {"type": "string"}}},
+        },
+        404: {"model": ErrorResponse, "description": "Run or log file not found."},
+    },
+)
 async def get_run_log(job_id: str, download: bool = False) -> FileResponse:
     """Serve the plain-text log file for a run."""
     managed = _get_run(job_id)
@@ -1341,7 +1461,11 @@ async def get_run_log(job_id: str, download: bool = False) -> FileResponse:
     )
 
 
-@router.get("/api/runs/{job_id}/artifacts", response_model=list[ArtifactItemDTO])
+@router.get(
+    "/api/runs/{job_id}/artifacts",
+    response_model=list[ArtifactItemDTO],
+    responses={404: {"model": ErrorResponse, "description": "Run not found."}},
+)
 async def list_run_artifacts(job_id: str) -> list[ArtifactItemDTO]:
     """Recursively list files inside the run's output/ directory."""
     managed = _get_run(job_id)
@@ -1373,7 +1497,19 @@ async def list_run_artifacts(job_id: str) -> list[ArtifactItemDTO]:
     return items
 
 
-@router.get("/api/runs/{job_id}/artifacts/{artifact_path:path}")
+@router.get(
+    "/api/runs/{job_id}/artifacts/{artifact_path:path}",
+    responses={
+        200: {
+            "description": "Downloaded artifact file.",
+            "content": {
+                "application/octet-stream": {"schema": {"type": "string", "format": "binary"}}
+            },
+        },
+        400: {"model": ErrorResponse, "description": "Invalid artifact path or path traversal."},
+        404: {"model": ErrorResponse, "description": "Run or artifact not found."},
+    },
+)
 async def download_run_artifact(job_id: str, artifact_path: str) -> FileResponse:
     """Download an output artifact after validating against path traversal."""
     managed = _get_run(job_id)

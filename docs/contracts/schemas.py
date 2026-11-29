@@ -27,6 +27,18 @@ BuildStatus = Literal["building", "ready", "build_failed"]
 RunStatus = Literal["queued", "running", "completed", "failed", "killed", "timed_out"]
 
 
+class HealthResponse(BaseModel):
+    """Health check response payload for `GET /api/health`."""
+
+    status: Literal["ok"]
+
+
+class ErrorResponse(BaseModel):
+    """Standard API error payload (`{\"detail\": \"<message>\" | [...]}`)."""
+
+    detail: str | list[dict[str, Any]]
+
+
 class RunEntity(BaseModel):
     """In-memory execution entity (logs/workspace live under DATA_DIR during active lifecycle)."""
 

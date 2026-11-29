@@ -28,7 +28,7 @@ from fastapi.responses import FileResponse
 from pydantic import ValidationError
 
 from app.config import get_settings
-from app.schemas import BuildStatus, CapabilityDTO, CapabilityManifest
+from app.schemas import BuildStatus, CapabilityDTO, CapabilityManifest, ErrorResponse
 
 router = APIRouter(tags=["capabilities"])
 
@@ -962,7 +962,11 @@ async def list_capabilities() -> list[CapabilityDTO]:
     )
 
 
-@router.get("/api/capabilities/{capability_id}", response_model=CapabilityDTO)
+@router.get(
+    "/api/capabilities/{capability_id}",
+    response_model=CapabilityDTO,
+    responses={404: {"model": ErrorResponse, "description": "Capability not found."}},
+)
 async def get_capability(capability_id: str) -> CapabilityDTO:
     """Return a single capability DTO by normalized ID."""
     cap_id = capability_id.lower()
@@ -975,7 +979,16 @@ async def get_capability(capability_id: str) -> CapabilityDTO:
     return record.dto
 
 
-@router.get("/api/capabilities/{capability_id}/export")
+@router.get(
+    "/api/capabilities/{capability_id}/export",
+    responses={
+        200: {
+            "description": "Stored capability .zip archive.",
+            "content": {"application/zip": {"schema": {"type": "string", "format": "binary"}}},
+        },
+        404: {"model": ErrorResponse, "description": "Capability or package archive not found."},
+    },
+)
 async def export_capability(capability_id: str) -> FileResponse:
     """Download the stored ``package.zip`` for a capability."""
     cap_id = capability_id.lower()
@@ -994,7 +1007,17 @@ async def export_capability(capability_id: str) -> FileResponse:
     return FileResponse(path=zip_path, media_type="application/zip", filename=f"{cap_id}.zip")
 
 
-@router.delete("/api/capabilities/{capability_id}", status_code=status.HTTP_204_NO_CONTENT)
+@router.delete(
+    "/api/capabilities/{capability_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    responses={
+        404: {"model": ErrorResponse, "description": "Capability not found."},
+        409: {
+            "model": ErrorResponse,
+            "description": "Capability has active/queued jobs or is currently building.",
+        },
+    },
+)
 async def delete_capability(capability_id: str) -> Response:
     """Remove a capability and its stored files and virtual environment."""
     cap_id = capability_id.lower()
@@ -1028,7 +1051,30 @@ async def delete_capability(capability_id: str) -> Response:
     "/api/capabilities",
     response_model=CapabilityDTO,
     status_code=status.HTTP_201_CREATED,
-    responses={200: {"model": CapabilityDTO, "description": "Capability updated"}},
+    responses={
+        200: {"model": CapabilityDTO, "description": "Existing capability updated."},
+        400: {
+            "model": ErrorResponse,
+            "description": (
+                "Invalid .zip archive, path traversal, symlink, zip bomb, "
+                "or missing root manifest.json."
+            ),
+        },
+        409: {
+            "model": ErrorResponse,
+            "description": (
+                "Active/queued jobs exist for capability or capability is currently building."
+            ),
+        },
+        413: {
+            "model": ErrorResponse,
+            "description": "Uploaded file exceeds MAX_UPLOAD_SIZE_MB.",
+        },
+        422: {
+            "model": ErrorResponse,
+            "description": "Invalid manifest.json JSON/schema or missing entrypoint file.",
+        },
+    },
 )
 async def upload_capability(
     response: Response,

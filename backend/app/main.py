@@ -8,14 +8,16 @@ import tempfile
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Any
 
 from fastapi import FastAPI, HTTPException, status
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.openapi.utils import get_openapi
 from fastapi.staticfiles import StaticFiles
 
 from app import capabilities, runs
 from app.config import get_settings
-from app.schemas import HealthResponse
+from app.schemas import ErrorResponse, HealthResponse, RunExitEventDTO
 
 
 def _verify_data_dir_writable(data_dir: Path) -> None:
@@ -43,6 +45,10 @@ def create_app() -> FastAPI:
     fastapi_app = FastAPI(
         title="Capability Launcher",
         version="0.1.0",
+        description=(
+            "REST and SSE API for packaging, managing, and running isolated Python scripts "
+            "(capabilities). No authentication is required."
+        ),
         lifespan=_lifespan,
     )
 
@@ -55,7 +61,17 @@ def create_app() -> FastAPI:
             allow_headers=["*"],
         )
 
-    @fastapi_app.get("/api/health", response_model=HealthResponse, tags=["health"])
+    @fastapi_app.get(
+        "/api/health",
+        response_model=HealthResponse,
+        tags=["health"],
+        responses={
+            503: {
+                "model": ErrorResponse,
+                "description": "DATA_DIR is unreachable or unwritable.",
+            }
+        },
+    )
     async def health_check() -> HealthResponse:
         data_dir = get_settings().data_dir
         try:
@@ -77,6 +93,25 @@ def create_app() -> FastAPI:
             StaticFiles(directory=frontend_dist_dir, html=True),
             name="frontend",
         )
+
+    def _custom_openapi() -> dict[str, Any]:
+        if fastapi_app.openapi_schema is not None:
+            return fastapi_app.openapi_schema
+        openapi_schema = get_openapi(
+            title=fastapi_app.title,
+            version=fastapi_app.version,
+            description=fastapi_app.description,
+            routes=fastapi_app.routes,
+        )
+        schemas = openapi_schema.setdefault("components", {}).setdefault("schemas", {})
+        if "RunExitEventDTO" not in schemas:
+            schemas["RunExitEventDTO"] = RunExitEventDTO.model_json_schema(
+                ref_template="#/components/schemas/{model}"
+            )
+        fastapi_app.openapi_schema = openapi_schema
+        return openapi_schema
+
+    fastapi_app.openapi = _custom_openapi  # type: ignore[method-assign]
 
     return fastapi_app
 

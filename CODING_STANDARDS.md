@@ -1,6 +1,6 @@
 # Capability Launcher — Architectural Standards
 
-> Source of truth: [prd.md](docs/prd.md), [api-plan.md](docs/System_Design/api-plan.md), [ui-plan.md](docs/System_Design/ui-plan.md), [schemas.py](docs/contracts/schemas.py), and [types.ts](docs/contracts/types.ts).
+> Source of truth: [prd.md](docs/prd.md), [api-plan.md](docs/System_Design/api-plan.md), [ui-plan.md](docs/System_Design/ui-plan.md), [schemas.py](docs/contracts/schemas.py), and `/openapi.json` ([frontend/src/types.ts](frontend/src/types.ts)).
 
 ---
 
@@ -19,7 +19,7 @@ backend/app/
 
 frontend/src/
 ├── api.ts           # Native fetch + EventSource helpers
-├── types.ts         # Synced from docs/contracts/types.ts
+├── types.ts         # Auto-generated from /openapi.json (scripts/generate_types.py)
 ├── pages/           # CatalogPage, CapabilityDetailPage, RunMonitorPage
 └── components/      # Shared UI primitives (badges, upload modal, confirm dialog, schema form)
 ```
