@@ -1,7 +1,7 @@
 {
   "id": "snapshot-probe",
   "title": "Update Lock & Rebuild Probe (v1)",
-  "description": "Baseline v1.0.0 package for verifying 409 Conflict update/delete rejection while a run is active or queued.",
+  "description": "Baseline v1.0.0 long-running script used to verify 409 Conflict guards against updating or deleting capabilities with active or queued runs.",
   "author": "qa-team",
   "version": "1.0.0",
   "entrypoint": "main.py",

@@ -1,7 +1,7 @@
 {
   "id": "interactive-greeter",
   "title": "Interactive Greeter & Param Echo",
-  "description": "Tests JSON Schema parameters, stdout/stderr streaming, interactive input() over two-way pipe, and structured output/result.json generation.",
+  "description": "Interactive CLI script reading JSON Schema params (CAPABILITY_PARAMS_FILE), prompting via input() over HTTP stdin, streaming stdout/stderr over SSE, and writing output/result.json.",
   "author": "qa-team",
   "version": "1.0.0",
   "entrypoint": "main.py",
@@ -34,7 +34,7 @@
       "interactive": {
         "type": "boolean",
         "title": "Prompt via input()",
-        "description": "When true, waits for one line via stdin input() over the WebSocket pipe.",
+        "description": "When true, waits for one line via stdin input() over the HTTP stdin endpoint.",
         "default": false
       }
     },

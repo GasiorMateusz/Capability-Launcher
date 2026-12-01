@@ -1,7 +1,7 @@
 {
   "id": "artifact-edge-cases",
   "title": "Artifact, Schema & Multi-Stdin Probe",
-  "description": "Tests nested JSON Schema params, multi-prompt interactive input(), nested output/ artifact paths, binary artifacts, and invalid output/result.json graceful degradation.",
+  "description": "Multi-prompt interactive script using object/array JSON Schema inputs, nested/binary output/ artifacts, and malformed or >1 MiB output/result.json graceful fallback.",
   "author": "qa-team",
   "version": "1.0.0",
   "entrypoint": "main.py",

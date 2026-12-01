@@ -1,7 +1,7 @@
 {
   "id": "csv-cleaner",
   "title": "CSV Cleaner",
-  "description": "Cleans and normalizes uploaded CSV files, trims whitespace, optionally drops empty rows, and writes output/cleaned.csv + output/result.json.",
+  "description": "ETL-style CSV cleanup script with third-party pip dependencies (tabulate), multipart file staging into input/, and downloadable output/cleaned.csv + output/result.json artifacts.",
   "author": "data-eng",
   "version": "1.0.0",
   "entrypoint": "main.py",

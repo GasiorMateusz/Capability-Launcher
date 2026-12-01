@@ -1,7 +1,7 @@
 {
   "id": "dep-conflict-v2",
   "title": "Dependency Isolation Probe (tabulate 0.9.0)",
-  "description": "Pins tabulate==0.9.0 to verify isolated per-capability venv execution alongside dep-conflict-v1.",
+  "description": "Third-party script pinning tabulate==0.9.0 in its own isolated venv to run concurrently alongside dep-conflict-v1.",
   "author": "platform-eng",
   "version": "1.0.0",
   "entrypoint": "main.py",

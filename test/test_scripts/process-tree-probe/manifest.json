@@ -1,7 +1,7 @@
 {
   "id": "process-tree-probe",
   "title": "Process Tree & Blast Radius Probe",
-  "description": "Spawns child subprocesses and simulates sleep, SIGTERM ignore, unhandled exceptions, non-zero exits, or segfaults to verify <1s process-group cleanup and API isolation.",
+  "description": "Multi-process script spawning child workers and simulating sleeps, SIGTERM resistance, unhandled exceptions, non-zero exits, or segfaults to verify <1s process-tree cleanup and API isolation.",
   "author": "ops-team",
   "version": "1.0.0",
   "entrypoint": "main.py",

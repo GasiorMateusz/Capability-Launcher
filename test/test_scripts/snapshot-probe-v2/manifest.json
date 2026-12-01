@@ -1,7 +1,7 @@
 {
   "id": "snapshot-probe",
   "title": "Update Lock & Rebuild Probe (v2)",
-  "description": "Updated v2.0.0 package with the same ID and an updated parameters_schema for POST /api/capabilities in-place rebuilds once no runs are active or queued.",
+  "description": "Updated v2.0.0 package (same ID, extended parameters_schema) verifying in-place capability upgrades via POST /api/capabilities once no runs are active or queued.",
   "author": "qa-team",
   "version": "2.0.0",
   "entrypoint": "main.py",

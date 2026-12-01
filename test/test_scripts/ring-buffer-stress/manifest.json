@@ -1,7 +1,7 @@
 {
   "id": "ring-buffer-stress",
   "title": "Ring Buffer Stress Probe",
-  "description": "Emits >10 MiB of indexed stdout/stderr lines to test byte-budget ring-buffer eviction, truncated replay, and .log persistence.",
+  "description": "High-volume log producer (>10 MiB stdout/stderr) verifying full .log persistence on disk, SSE replay from byte 0, and bounded browser log rendering.",
   "author": "qa-team",
   "version": "1.0.0",
   "entrypoint": "main.py",

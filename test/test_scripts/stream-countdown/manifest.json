@@ -1,7 +1,7 @@
 {
   "id": "stream-countdown",
   "title": "Stream Countdown & Signal Probe",
-  "description": "Tests custom entrypoint filename, timed streaming output, reconnect replay, cancellation (SIGTERM/SIGKILL), non-zero exit codes, and timeout_seconds.",
+  "description": "Long-running batch progress script using a custom entrypoint (runner.py) to verify live stdout/stderr SSE streaming, reconnect replay, cancellation (SIGTERM/SIGKILL), and non-zero exit codes (unknown manifest fields like timeout_seconds are ignored).",
   "author": "ops-team",
   "version": "1.0.0",
   "entrypoint": "runner.py",
